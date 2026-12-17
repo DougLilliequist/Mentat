@@ -1,0 +1,3 @@
+id: colours-from-palette
+valid: ['let c = p.bad;', 'let c = Color32::TRANSPARENT;', 'impl Palette { fn at() { Color32::from_rgb(1, 2, 3); } }']
+invalid: ['let c = Color32::from_rgb(1, 2, 3);', 'let c = Color32::RED;', 'let c = egui::Color32::WHITE;']

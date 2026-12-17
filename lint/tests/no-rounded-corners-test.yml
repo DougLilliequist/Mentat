@@ -1,0 +1,3 @@
+id: no-rounded-corners
+valid: ['p.rect_filled(r, CornerRadius::ZERO, c)', 'f.corner_radius(0)']
+invalid: ['p.rect_filled(r, CornerRadius::same(4), c)', 'f.corner_radius(6)', 'let c = CornerRadius { nw: 2, ..d };']

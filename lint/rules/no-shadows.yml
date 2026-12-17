@@ -1,0 +1,9 @@
+id: no-shadows
+language: rust
+severity: error
+message: No shadows. Depth comes from lines and tones.
+rule:
+  any:
+    - pattern: $X.shadow($A)
+    - kind: struct_expression
+      has: { field: name, regex: '(^|::)Shadow$' }

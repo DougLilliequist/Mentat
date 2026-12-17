@@ -1,0 +1,16 @@
+id: no-blended-fades
+language: rust
+severity: error
+message: Nothing fades by blending.
+note: Lose pixels to the dither instead - `show` on a Box2, `bayer8` in a shader, `Dots::fill` for what egui draws. An opaque tone comes from `mix`.
+rule:
+  any:
+    - pattern: $X.gamma_multiply($A)
+    - pattern: $X.linear_multiply($A)
+    - pattern: $X.gamma_multiply_u8($A)
+    - pattern: $X.set_opacity($A)
+    - pattern: $X.multiply_opacity($A)
+    - pattern: Color32::from_black_alpha($A)
+    - pattern: Color32::from_white_alpha($A)
+    - pattern: Color32::from_rgba_unmultiplied($$$A)
+    - pattern: Color32::from_rgba_premultiplied($$$A)

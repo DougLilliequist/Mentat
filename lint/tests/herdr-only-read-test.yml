@@ -1,0 +1,3 @@
+id: herdr-only-read
+valid: ['fn f() { line::ask(&s, "pane.current", json!({})); }', 'fn f() { send(s, "events.subscribe", p, w); }']
+invalid: ['fn f() { line::ask(&s, "pane.send_text", json!({})); }', 'fn f() { send(s, "session.stop", p, w); }']

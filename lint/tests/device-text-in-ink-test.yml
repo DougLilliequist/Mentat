@@ -1,0 +1,3 @@
+id: device-text-in-ink
+valid: ['fn labels() { Ink::line(&p, t, 8.0, sans, c).draw(&p, at, true); }', 'fn chrome() { p.text(at, a, t, f, c); }']
+invalid: ['fn labels() { if a { paint.text(at, a, t, f, c); } }', 'fn code() { paint.galley(at, g, c); }']

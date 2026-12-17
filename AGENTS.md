@@ -1,0 +1,41 @@
+# AGENTS.md
+
+Mentat draws a code base as a live node patch (eframe 0.36 for window, text and input; our own wgpu pipelines for the patch).
+
+- `lang.rs` one file → facts (tree-sitter). `resolve.rs` all facts → graph. `project.rs` scan, watch, check command.
+- `tree.rs` folders as levels. `layout.rs` places one level. `route.rs` straight cords: lanes and columns between devices. `scene.rs` births, deaths and motion. `gpu.rs` boxes and cords (WGSL). `app.rs` camera, input, drawing.
+- `find.rs` searches text, file names and declarations. `app/search.rs` IntelliJ's keys, the find bar and the list. Longer key combinations are checked first, since egui lets shorter ones match them.
+- `term.rs` a terminal (alacritty_terminal) drawn by egui. `herdr.rs` which agent the person is with, and where it works; it only reads. `app/side.rs` the panel, and the projects kept ready behind it. Nothing of this may run or read before the terminal is opened: Mentat has to work for people without agents.
+- `app/hand.rs` devices moved by hand, on the grid (`layout::GRID`), kept per level. `app/wish.rs` components asked for with a right-click; only `hand_over` presses Enter in the terminal.
+- `link.rs` the socket between window and agent. `mcp.rs` the stdio server; it analyses the project itself and only sends visual commands over the socket.
+
+## Checks
+
+The full list, with what each one guards, is `.claude/skills/verify/SKILL.md`. In short:
+
+- `ast-grep scan`: the rules below, as code (`lint/rules`, tests in `lint/tests`). A Claude hook runs it after each edit. An exception
+  goes in the code with its reason: `// ast-grep-ignore: <rule>`.
+- `target/release/mentat --verify [dir]`: a real window, worked by its own pointer. The patch updates only when something happens to it
+  (hover, scroll, drag, a change); at rest nothing is drawn; memory stays under its limits. Also on three.js (see the checklist).
+
+- `cargo test --release` covers analysis, layout, the watcher, the window (offscreen) and an MCP session.
+- See it without a window: `MENTAT_PNG=/some/dir MENTAT_VIEW=/some/project/folder cargo test --release app::` writes PNGs. Don't use `screencapture`.
+- After touching `lang.rs` or `resolve.rs`: `MENTAT_SCAN=~/dgpu:~/dougl:~/Tools/photocraft cargo test --release scan -- --nocapture`.
+  These projects build, so a reported fault there is almost always ours. False red is worse than missed red.
+
+- After touching input or levels: `MENTAT_SEED=7 MENTAT_MONKEY=4000 cargo test --release monkey` presses, scrolls and edits at random.
+  One run at a time: it uses the GPU, and stops itself at 2 GB. Device
+  indices don't survive a change of level, so return from `input` as soon as one happens.
+
+## Look
+
+Tokens come from the dougl portfolio (`Palette::at`), light and dark. Black, white and grey only; red means broken and nothing else.
+
+- Only `App::ui` asks for the next frame, while something moves (`busy`); threads wake the window with news. The patch is kept
+  (`Kept`) and worked out again only when its key changes: add what it is drawn from to `patch_key`.
+- No rounded corners, no shadows. Lights, ports and tiles are squares too.
+- Nothing fades by blending. What comes, goes or steps back loses pixels to the portfolio's 8x8 Bayer dither: `show` on a `Box2`, `bayer8`
+  in the shader, `Dots::fill` for what egui draws. An opaque tone that means something (muted text, a dimmer comment) is fine.
+- Text that belongs to a device goes through `Ink`, not `paint.text`. egui puts glyphs on whole pixels, so anything else judders while the
+  view moves. Edges and text settle on whole pixels once it rests (`Motion::crisp`).
+- Cords are 2 points wide at any zoom.

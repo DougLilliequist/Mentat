@@ -1,0 +1,20 @@
+id: colours-from-palette
+language: rust
+severity: error
+message: Colours come from Palette.
+note: Black, white and grey only. Red (`p.bad`) means broken and nothing else.
+files: ['src/**']
+ignores: ['src/term.rs', 'src/verify.rs']
+rule:
+  any:
+    - pattern: Color32::from_rgb($$$A)
+    - pattern: Color32::from_gray($A)
+    - kind: scoped_identifier
+      regex: '^(egui::)?Color32::(BLACK|WHITE|GRAY|RED|GREEN|BLUE|YELLOW|ORANGE|LIGHT_\w+|DARK_\w+|GOLD|CYAN|MAGENTA|PURPLE|BROWN|KHAKI)$'
+  not:
+    any:
+      - matches: in-tests
+      - inside:
+          kind: impl_item
+          stopBy: end
+          has: { field: type, regex: '^(Palette|Dots)$' }

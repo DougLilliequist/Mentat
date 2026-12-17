@@ -1,0 +1,13 @@
+id: one-place-presses-enter
+language: rust
+severity: error
+message: Only `hand_over` presses Enter in the terminal.
+note: Elsewhere it could run something in a shell, or answer a question that an agent has open.
+files: ['src/app.rs', 'src/app/**']
+rule:
+  pattern: $T.enter()
+  not:
+    inside:
+      kind: function_item
+      stopBy: end
+      has: { field: name, regex: '^hand_over$' }

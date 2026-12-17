@@ -1,0 +1,7 @@
+id: in-tests
+language: rust
+rule:
+  inside:
+    kind: mod_item
+    stopBy: end
+    has: { field: name, regex: '^tests$' }

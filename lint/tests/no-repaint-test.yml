@@ -1,0 +1,3 @@
+id: no-repaint
+valid: ['link::serve(&r, s, move || wake.request_repaint())', 'ctx.request_repaint_after(d)', 'mod tests { fn a() { ctx.request_repaint(); } }']
+invalid: ['fn a() { ctx.request_repaint(); }', 'area.show(|ui| { ui.ctx().request_repaint(); })']

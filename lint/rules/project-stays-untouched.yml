@@ -1,0 +1,20 @@
+id: project-stays-untouched
+language: rust
+severity: error
+message: Mentat doesn't change the project it shows.
+note: What it has to remember goes under `home()`.
+files: ['src/**']
+ignores: ['src/verify.rs', 'src/link.rs', 'src/term.rs']
+rule:
+  any:
+    - pattern: std::fs::$F($P, $$$A)
+    - pattern: std::fs::$F($P)
+    - pattern: fs::$F($P, $$$A)
+    - pattern: fs::$F($P)
+  not:
+    any:
+      - matches: in-tests
+      - inside: { kind: function_item, stopBy: end, has: { field: parameters, regex: Harness } }
+constraints:
+  F: { regex: '^(write|remove_\w+|create_dir\w*|rename|copy|hard_link|set_permissions)$' }
+  P: { not: { regex: '^(&)?(home\(\)|Self::file\()' } }

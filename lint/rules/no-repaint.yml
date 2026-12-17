@@ -1,0 +1,13 @@
+id: no-repaint
+language: rust
+severity: error
+message: Asking for a frame here can keep a window at rest awake.
+note: Report that something moves (`busy`), so `App::ui` asks once. A thread may wake the window with news, in a `move ||` it is given. For something that happens later, use request_repaint_after. Otherwise say why, with an ignore comment.
+files: ['src/**']
+ignores: ['src/verify.rs']
+rule:
+  pattern: $X.request_repaint()
+  not:
+    any:
+      - matches: in-tests
+      - inside: { kind: closure_expression, stopBy: end, regex: '^move \|\| \w+\.request_repaint\(\)$' }

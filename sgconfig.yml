@@ -1,0 +1,6 @@
+# Rules for work on Mentat itself: `ast-grep scan`, and `ast-grep test --skip-snapshot-tests` for the rules.
+# An exception goes in the code, with its reason: // ast-grep-ignore: <id>
+ruleDirs: [lint/rules]
+utilDirs: [lint/utils]
+testConfigs:
+  - testDir: lint/tests

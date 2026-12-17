@@ -1,0 +1,3 @@
+id: no-shadows
+valid: ['v.window_shadow = egui::Shadow::NONE']
+invalid: ['f.shadow(s)', 'let s = egui::Shadow { blur: 4, ..d };']

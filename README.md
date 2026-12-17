@@ -1,0 +1,149 @@
+# Mentat
+
+A live node patch of a code base, for you and your coding agent. Every file is a device, every import a cord,
+every event a striped cord from emitter to listener. Link a project, let it bake, and the patch follows the code from then on.
+
+    cargo run --release -- ~/dgpu
+    cargo run --release -- ~/dgpu/examples/flocking    # the same project, opened on one sketch
+    cargo install --path . --locked                    # then: mentat [dir]
+
+Ready-made builds for macOS (Apple silicon and Intel), Windows and Linux are on the
+[releases page](https://github.com/DougLilliequist/Mentat/releases): unpack, and run `mentat`. They are not signed, so on macOS
+run `xattr -d com.apple.quarantine mentat` once, or right-click it and choose Open. Every push to `main` also builds them, as artifacts of
+the [build workflow](https://github.com/DougLilliequist/Mentat/actions); a tag like `v0.2.0` makes a release of them.
+
+With no folder it opens the last project. The project name (top left), ⌘O or dropping a folder links another. A folder inside a
+git repository bakes the whole repository, so aliases resolve, and opens on that folder.
+
+## Levels
+
+The patch shows one folder at a time. A folder inside it is one device, with a tile per file; double-click or zoom right in to enter,
+Esc, U, the breadcrumb or zooming right out to leave. A cord between folders stands for every import between them, and gets thicker
+with their number. What the folder uses from elsewhere stands at the top, and what uses it at the bottom, each named with its folder: as files up to 14,
+by folder beyond that. A folder that does both stands there once, on the side with more cords. Red and emitters show through, so a fault can be followed down from the top.
+
+## The patch
+
+- **Cords** run from the file that provides to the file that uses: out of the bottom, into the top, as in Max.
+- **Straight or curved**: cords turn at right angles and run around devices; those that share an end share a line. Splines are one
+  click (or C) away.
+- **Light along a cord** shows which way it goes, for the file or folder under the pointer. It fades while you scroll or zoom and
+  returns as you slow down. Click Flow (or press A) to do without. Nothing moves when nothing is under the pointer.
+- **Languages**: click one at the top to leave its files out, and again for them to return. Rust starts out hidden in projects that
+  are mostly something else. These choices are kept in `~/.mentat/settings.json`.
+- **Striped cords** are events. Under the pointer, the stripes march from the emitter to every listener; the panel lists them per event.
+- **Ringed light**: the file emits. **Light red**: the file is broken (syntax error, an import that isn't there, a name that
+  isn't exported). A red pin on top is an import that leads nowhere.
+- **Dashed ghost**: the agent plans to write this file, and dashed cords are the ones it plans. It turns solid when the file exists.
+- **Cords** are 2 points wide at every zoom.
+- **Hollow devices** above and below a folder's own are files from elsewhere: above what it uses, below what uses it. They show
+  their folder under the name, and a line with a label keeps them apart from the folder's own files.
+- **A quiet cord back up**: two folders that use each other. The cord against the flow is dimmer until you point at it, and is
+  named with the file it is for (`main.js`, or `main.js +2`). Inside the folder, that file is a device of its own, and the loop is gone.
+
+| | |
+|---|---|
+| scroll, pinch | zoom; over readable code, scroll reads the code |
+| drag | pan; on a device (on its title when the code is readable), move it |
+| ctrl-drag, shift-click | pick several devices; a drag moves them all |
+| ⌘Z, R or Tidy | undo a move, or lay the level out again |
+| right-click | ask for a component there (or for the device under the pointer, or the picked ones) |
+| click | select: neighbours stay lit, the panel opens |
+| double-click, Enter | open a file's code, or go into a folder |
+| Esc | back out one step, then up a level |
+| U | up a level |
+| ⌘J, ⌥F12 | terminal |
+| F / T / L / C / A | fit / theme / follow edits / cords straight or curved / flow along the cords |
+
+## Arranging
+
+Devices stand on a grid of 20 units and move from step to step. Once one is moved, the whole level keeps its places, so a new file
+doesn't shuffle the rest: it goes next to what it uses or is used by. Cords find their way around devices wherever they stand.
+Places are kept per project in `~/.mentat/arranged-<id>.json`. Tidy (top right) or R gives the level back to the layout, and ⌘Z undoes.
+
+## Components
+
+Right-click on the patch, write what you want there, and press Enter. Shift+Enter is a new line, and Esc keeps the box.
+
+- With an agent in the terminal, the text goes into its prompt with where you put it, and Enter follows only when the prompt shows the text.
+  Mentat never types into a bare shell, and waits while the agent has a question open.
+- Without one, the box waits, and any agent with the MCP server finds it with `look`.
+- The agent says with `component` what it becomes. A new file in that folder: the box turns into the device, right where it is.
+  A better place, or a file that already does it: the box gets smaller and goes to that device. An agent without the tool: the first new
+  file after it is taken, if only one box is waiting.
+
+## Terminal
+
+Mentat is a viewer first: the terminal is closed until you ask for it, and until then Mentat neither runs nor reads anything of an agent's.
+
+Terminal (top right), ⌘J or ⌥F12 opens it next to the patch. It runs [herdr](https://herdr.dev), or your shell where herdr isn't installed.
+`mentat --terminal` starts with it open, and `mentat --terminal='<command>'` runs something else in it.
+
+- **The patch follows the agent you are with in herdr.** Go to another agent and the patch goes to the project it works in. The last five
+  projects stay baked, each at the level you left it. Choose a project yourself and it stays until you go to another agent.
+- **Where an agent works** is the folder herdr reports. For Claude Code it is also the files of its latest edits, read from its transcript
+  in `~/.claude/projects` on this computer. Files it edits in this turn are marked as working.
+- **Put a file in the prompt** with ⌘click on its device, ⌘Enter for the selected one, or "Add to claude" in the panel. It is typed, not
+  sent. With a line open it names the line.
+- ⌘ shortcuts stay with the patch while the terminal has the keyboard.
+
+## Finding things
+
+IntelliJ's shortcuts for macOS. Click a word in an open file to put the caret on it.
+
+| | |
+|---|---|
+| ⌘F | find in the open file; with a folder selected, in that folder; otherwise on this level |
+| Enter, ⌘G, F3 / with Shift | next hit / previous hit |
+| ⌘⇧F | find in all files |
+| Shift Shift, ⌘⇧O | go to a file by a few letters of its name (`hwg`), or to a line in it (`hwg:40`) |
+| ⌘E | recent files |
+| ⌘B, ⌘click | go to the declaration, through files that only pass it on; on a declaration, its usages |
+| ⌥F7 | usages |
+| ⌘F12 | what this file declares |
+| ⌘L | go to line |
+| F2 / ⇧F2 | next / previous error |
+| ⌘⌥← ⌘⌥→, ⌘[ ⌘] | back / forward |
+| arrows, PageUp, PageDown, ⌘↑ ⌘↓ | scroll |
+
+Search ignores case until you type a capital. Declarations are found by the look of the line, not by type, so a method name that several
+classes share can lead to the wrong one.
+
+## Deeper checks
+
+The built-in checks need no setup but don't type-check. `--check` runs your own command after each change and marks what it reports:
+
+    mentat --check 'cargo check --message-format short'
+    mentat --check 'npx svelte-check --output machine'
+    mentat --check 'npx tsc --noEmit'
+
+## Agents (MCP)
+
+    claude mcp add -s user mentat -- mentat mcp
+
+The server uses the folder the agent runs in. The reading tools work with no window open.
+
+| reads | shows |
+|---|---|
+| `overview` size, hubs, emitters, what's broken | `open` the window |
+| `inspect` one file's relationships | `focus` enter a folder, frame files, or open code at a line |
+| `impact` everything that depends on a file | `mark` a file working / review / done / note (done goes away after 10 seconds) |
+| `trace` how two files connect | `plan` ghosts for files about to be written |
+| `look` what the person has selected, the components they ask for, and what the plan lacks | `component` what a component becomes, or where it goes |
+| | `clear` |
+
+## Working on Mentat
+
+`.claude/skills/verify/SKILL.md` is the checklist: rules, tests, and `mentat --verify`, which works a real window and measures idle frames,
+frame time and memory. `ast-grep scan` checks the rules of AGENTS.md (`lint/rules`). They apply to Mentat's own code only.
+
+## Licenses
+
+Mentat is MIT licensed (`LICENSE`). It ships Geist Mono and Host Grotesk under the SIL Open Font License 1.1 (`assets/licenses`).
+
+## Limits
+
+- Reads JS, TS, Svelte (scripts, not templates), Rust, Python, and shaders (WGSL, GLSL, HLSL, Metal: includes and brackets only).
+- Events pair by name (`emit('x')` with `on('x')`), narrowed by where the listener's object was imported from. Names built at
+  runtime, Rust channels and callback props aren't seen.
+- The agent link uses a Unix socket in `~/.mentat`, so on Windows the window and the reading tools work but not the showing ones.

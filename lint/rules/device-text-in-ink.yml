@@ -1,0 +1,13 @@
+id: device-text-in-ink
+language: rust
+severity: error
+message: Text that belongs to a device goes through Ink, or it judders while the view moves.
+note: Ink::line(paint, text, size, font, colour).draw(paint, at, crisp)
+rule:
+  any:
+    - pattern: $P.text($$$A)
+    - pattern: $P.galley($$$A)
+  inside:
+    kind: function_item
+    stopBy: end
+    has: { field: name, regex: '^(labels|code|show_patch)$' }

@@ -1,0 +1,3 @@
+id: one-place-presses-enter
+valid: ['fn hand_over() { if a { t.enter(); } }', 'fn input() { self.enter(i, view, now); }']
+invalid: ['fn send() { t.enter(); }']

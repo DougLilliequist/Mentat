@@ -1,0 +1,15 @@
+id: no-rounded-corners
+language: rust
+severity: error
+message: Nothing in Mentat has round corners.
+note: Use CornerRadius::ZERO, or `.corner_radius(0)` on an egui frame.
+rule:
+  any:
+    - pattern: CornerRadius::same($A)
+    - pattern: CornerRadius::from($A)
+    - kind: struct_expression
+      has: { field: name, regex: 'CornerRadius$' }
+    - all:
+        - pattern: $X.corner_radius($N)
+        - not: { pattern: $X.corner_radius(0) }
+        - not: { pattern: '$X.corner_radius(CornerRadius::ZERO)' }
