@@ -4,12 +4,18 @@
 use super::*;
 use crate::layout::{GRID, free_spot, snap};
 use crate::scene::{GROW, WIDTH};
+use std::path::Path;
 use eframe::egui::{Frame as Boxed, KeyboardShortcut, Modifiers, TextEdit};
 
 /// Width of the box on screen while it's written in.
 const WIDE: f32 = 340.0;
 /// An agent shows what it got well within this.
 const PATIENCE: f64 = 4.0;
+/// An agent that has just started is ready for a box once its screen stood still this long: not while it draws, nor
+/// before it takes pastes as pastes.
+const STILL: f64 = 1.0;
+/// Still this long without taking pastes as pastes: an agent that never will. It is for the person to send.
+const GIVE_UP: f64 = 5.0;
 
 #[derive(Default)]
 pub struct Wishes {
@@ -19,6 +25,8 @@ pub struct Wishes {
     pub typing: bool,
     /// The agent uses the tool, so there is no need to guess which new file is whose.
     told: bool,
+    /// While boxes wait for an agent in the terminal: its screen, since when it looks like that, and since when the agent is there.
+    still: Option<(u64, f64, f64)>,
 }
 
 struct Wish {
@@ -33,12 +41,16 @@ struct Wish {
     stage: Stage,
     note: String,
     grab: bool,
+    /// Sent by itself to an agent that had just started, without arriving: how often, and the screen it met.
+    /// A dialog before the prompt (trust this folder?) takes no paste; it is tried again once the screen is another.
+    tries: u8,
+    missed: Option<u64>,
 }
 
 enum Stage {
     Writing,
     /// In the prompt, and Enter follows once it shows up there.
-    Sending { since: f64, seen: usize, pane: Option<PathBuf> },
+    Sending { since: f64, seen: usize, pane: Option<PathBuf>, auto: bool },
     /// Somebody's, or anybody's. With the files there were by then.
     Waiting { who: Option<String>, had: Arc<Graph> },
     /// On the way to the device it belongs to.
@@ -52,8 +64,40 @@ impl Wish {
 
     fn size(&self, paint: &Painter) -> Vec2 {
         let text = Ink::wrapped(paint, self.text.clone(), 8.0, sans, Color32::PLACEHOLDER, WIDTH - 24.0);
-        vec2(WIDTH, ((HEAD + 12.0 + text.size_now().y.min(90.0) + 12.0) / GRID).ceil() * GRID)
+        // Room for what can be done while nobody has it.
+        let ways = if self.unclaimed() { ACTIONS } else { 0.0 };
+        vec2(WIDTH, ((HEAD + 12.0 + text.size_now().y.min(90.0) + 12.0 + ways) / GRID).ceil() * GRID)
     }
+
+    /// Up for an agent, but no agent has it.
+    fn unclaimed(&self) -> bool {
+        matches!(self.stage, Stage::Waiting { who: None, .. })
+    }
+
+    /// What an agent is told: the words, where they were put, and how to answer.
+    fn prompt(&self, root: Option<&Path>) -> String {
+        let dir = root.map(|r| r.join(&self.level)).unwrap_or_default();
+        let next = if self.with.is_empty() { String::new() } else { format!(", with {}", self.with.join(", ")) };
+        format!(
+            "{} [I put this on the Mentat patch in {}{next}. First decide where it belongs in the project, and say so with the mentat tool `component`, id {}, if you have it. Then build it. This is {}]",
+            self.text,
+            dir.display(),
+            self.id,
+            self.tag()
+        )
+    }
+}
+
+/// Height of the line of actions on a box nobody has, world units.
+const ACTIONS: f32 = 14.0;
+
+/// What can be done with a box nobody has.
+#[derive(Clone, Copy)]
+enum Way {
+    /// For an agent somewhere else.
+    Copy,
+    /// To start one.
+    Terminal,
 }
 
 impl App {
@@ -82,6 +126,8 @@ impl App {
             stage: Stage::Writing,
             note: String::new(),
             grab: true,
+            tries: 0,
+            missed: None,
         });
         (self.wishes.typing, self.side.focused) = (true, false);
     }
@@ -92,36 +138,32 @@ impl App {
         free_spot(want, size, &taken)
     }
 
-    fn send(&mut self, k: usize, now: f64) {
+    fn send(&mut self, k: usize, now: f64, auto: bool) {
         let w = &mut self.wishes.list[k];
         let text: String = w.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).collect();
         if text.is_empty() {
             return;
         }
         w.text = text.clone();
-        let (id, level, with, tag) = (w.id, w.level.clone(), w.with.clone(), w.tag());
+        let (id, tag) = (w.id, w.tag());
         {
             // Any agent can find it, also one that isn't in our terminal.
             let mut s = self.shared.lock();
             s.wishes.retain(|w| w.id != id);
-            s.wishes.push(link::Wish { id, text: text.clone(), dir: level.clone(), with: with.clone() });
+            s.wishes.push(link::Wish { id, text, dir: w.level.clone(), with: w.with.clone() });
         }
-        // Words for an agent must never end up in a shell or an editor.
+        // Words for an agent must never end up in a shell or an editor. It waits for the first agent to start there,
+        // or for one elsewhere that finds it with `look`.
         let (Some(_), Some(t)) = (self.side.agent(), self.side.running()) else {
-            w.note = "waits for an agent".into();
+            w.note = "no agent yet".into();
             w.stage = Stage::Waiting { who: None, had: self.whole.clone() };
             return;
         };
-        let dir = self.root.as_ref().map(|r| r.join(&level)).unwrap_or_default();
-        let next = if with.is_empty() { String::new() } else { format!(", with {}", with.join(", ")) };
-        let say = format!(
-            "{text} [I put this on the Mentat patch in {}{next}. First decide where it belongs in the project, and say so with the mentat tool `component`, id {id}, if you have it. Then build it. This is {tag}]",
-            dir.display()
-        );
+        let say = w.prompt(self.root.as_deref());
         let seen = t.count(&tag);
         t.insert(&say);
         w.note.clear();
-        w.stage = Stage::Sending { since: now, seen, pane: self.side.of.clone() };
+        w.stage = Stage::Sending { since: now, seen, pane: self.side.of.clone(), auto };
     }
 
     fn forget(&mut self, k: usize) {
@@ -129,10 +171,52 @@ impl App {
         self.shared.lock().wishes.retain(|s| s.id != w.id);
     }
 
+    /// Sends what waits to an agent that has just started, once it is ready for it. Asks for a frame only for its
+    /// next deadline: what the agent prints wakes the window by itself.
+    fn offer(&mut self, now: f64, ctx: &egui::Context) {
+        // Still nobody else's (an agent elsewhere answers with `component`, and then it is gone from here), and not
+        // sent by itself twice, nor again to the screen it missed.
+        let waiting: Vec<usize> = {
+            let s = self.shared.lock();
+            let up = |w: &Wish| w.unclaimed() && w.tries < 2 && s.wishes.iter().any(|x| x.id == w.id);
+            (0..self.wishes.list.len()).filter(|&k| up(&self.wishes.list[k])).collect()
+        };
+        let (Some(who), Some(t), false) = (self.side.agent(), self.side.running(), waiting.is_empty()) else {
+            self.wishes.still = None;
+            return;
+        };
+        let (pastes, screen) = t.screen_state();
+        let who = who.to_string();
+        let up: Vec<usize> = waiting.into_iter().filter(|&k| self.wishes.list[k].missed != Some(screen)).collect();
+        let (since, first) = match self.wishes.still {
+            Some((s, since, first)) if s == screen => (since, first),
+            Some((_, _, first)) => (now, first),
+            None => (now, now),
+        };
+        self.wishes.still = Some((screen, since, first));
+        let sending = self.wishes.list.iter().any(|w| matches!(w.stage, Stage::Sending { .. }));
+        if sending || up.is_empty() {
+            // One at a time: Enter sends all that is in the prompt.
+        } else if pastes && now - since >= STILL {
+            self.wishes.still = None;
+            self.send(up[0], now, true);
+        } else if !pastes && now - first >= GIVE_UP {
+            // It never will take a paste as a paste: for the person to send, with a click, as before. Once.
+            for k in up {
+                let w = &mut self.wishes.list[k];
+                (w.tries, w.note) = (2, format!("click to send to {who}"));
+            }
+        } else {
+            let next = if pastes { since + STILL } else { first + GIVE_UP };
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((next - now).max(0.0)));
+        }
+    }
+
     /// Presses Enter for what has arrived in the prompt.
-    fn hand_over(&mut self, now: f64) {
+    fn hand_over(&mut self, now: f64, ctx: &egui::Context) {
+        self.offer(now, ctx);
         for w in &mut self.wishes.list {
-            let Stage::Sending { since, seen, pane } = &w.stage else { continue };
+            let Stage::Sending { since, seen, pane, auto } = &w.stage else { continue };
             let (agent, tag) = (self.side.agent(), w.tag());
             let same = agent.is_some() && self.side.of == *pane;
             let term = self.side.running().filter(|_| same);
@@ -140,6 +224,12 @@ impl App {
                 // It's in the prompt of the agent it was meant for, and nothing else is open there.
                 t.enter();
                 w.stage = Stage::Waiting { who: agent.map(String::from), had: self.whole.clone() };
+            } else if *auto && now - since > PATIENCE {
+                // Nobody chose this moment, so nothing opens: it waits for the screen to change, once more.
+                w.tries += 1;
+                w.missed = self.side.running().map(|t| t.screen_state().1);
+                w.note = if w.tries < 2 { "waits for the prompt".into() } else { format!("click to send to {}", agent.unwrap_or("the agent")) };
+                w.stage = Stage::Waiting { who: None, had: self.whole.clone() };
             } else if term.is_none() || now - since > PATIENCE {
                 w.note = "It didn't arrive in the prompt. Look at the terminal".into();
                 w.stage = Stage::Writing;
@@ -205,7 +295,7 @@ impl App {
 
     /// Draws the boxes of this level and takes what's typed in them. True while one moves.
     pub(super) fn show_wishes(&mut self, ui: &mut egui::Ui, view: Rect, p: &Palette, (now, dt): (f64, f32)) -> bool {
-        self.hand_over(now);
+        self.hand_over(now, ui.ctx());
         self.wishes.typing = false;
         if self.wishes.list.is_empty() {
             return false;
@@ -213,7 +303,8 @@ impl App {
         let v = View { screen: view, cam: self.cam };
         let paint = ui.painter().with_clip_rect(view);
         let listener = self.side.agent().map(String::from).filter(|_| self.listener().is_some());
-        let (mut busy, mut send, mut drop) = (false, None, vec![]);
+        let (mut busy, mut send, mut drop, mut open_side) = (false, None, vec![], false);
+        let root = self.root.clone();
         for k in 0..self.wishes.list.len() {
             let w = &mut self.wishes.list[k];
             if w.level != self.level || self.open.is_some() {
@@ -253,7 +344,7 @@ impl App {
                         let foot = match &listener {
                             _ if !w.note.is_empty() => w.note.clone(),
                             Some(who) => format!("Enter sends it to {who}"),
-                            None => "Enter puts it up for an agent".into(),
+                            None => "No agent in the terminal: Enter keeps it for the first to start".into(),
                         };
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new(foot).font(mono(11.0)).color(p.mute));
@@ -305,6 +396,7 @@ impl App {
             let paint = paint.with_clip_rect(r.intersect(view));
             let crisp = self.motion.crisp();
             let pad = vec2(12.0, 7.0) * s;
+            let mut ways: Vec<(Rect, Way)> = vec![];
             if s * 6.0 > 4.0 {
                 let state = match &w.stage {
                     Stage::Waiting { who: Some(who), .. } => format!("sent to {who}"),
@@ -316,6 +408,20 @@ impl App {
                 let room = vec2(r.width() - pad.x - state.size_now().x, pad.y);
                 state.draw(&paint, r.min + room, crisp);
                 Ink::wrapped(&paint, w.text.clone(), 8.0 * s, sans, p.fg, r.width() - pad.x * 2.0).draw(&paint, r.min + vec2(pad.x, HEAD * s), crisp);
+                if w.unclaimed() {
+                    let mut x = r.min.x + pad.x;
+                    let all = [("Copy prompt", Way::Copy), ("Open the terminal", Way::Terminal)];
+                    for (name, way) in all.into_iter().filter(|(_, way)| !matches!(way, Way::Terminal) || !self.side.on) {
+                        let size = Ink::line(&paint, name, 6.0 * s, mono, p.mute).size_now();
+                        let rect = Rect::from_min_size(pos2(x, r.max.y - pad.y - size.y), size);
+                        let on = ui.rect_contains_pointer(rect.expand(3.0));
+                        let c = if on { p.fg } else { p.mute };
+                        Ink::line(&paint, name, 6.0 * s, mono, c).draw(&paint, rect.min, crisp);
+                        paint.line_segment([rect.left_bottom() + vec2(0.0, 1.0), rect.right_bottom() + vec2(0.0, 1.0)], Stroke::new(1.0, c));
+                        ways.push((rect.expand(3.0), way));
+                        x = rect.max.x + 16.0 * s;
+                    }
+                }
             }
             if let Stage::Sending { .. } = w.stage {
                 // The screen of the terminal is looked at until it's there.
@@ -330,9 +436,19 @@ impl App {
                     for (a, b) in [(c.left_top(), c.right_bottom()), (c.right_top(), c.left_bottom())] {
                         paint.line_segment([a, b], Stroke::new(1.5, if on { p.fg } else { p.mute }));
                     }
+                    let way = ways.iter().find(|(rect, _)| ui.rect_contains_pointer(*rect)).map(|w| w.1);
                     if res.clicked() && on {
                         drop.push(k);
-                    } else if res.clicked() && matches!(w.stage, Stage::Waiting { who: None, .. }) {
+                    } else if res.clicked() && let Some(way) = way {
+                        match way {
+                            Way::Copy => {
+                                ui.ctx().copy_text(w.prompt(root.as_deref()));
+                                w.note = "prompt copied".into();
+                            }
+                            Way::Terminal => open_side = true,
+                        }
+                        busy = true;
+                    } else if res.clicked() && w.unclaimed() {
                         // Nobody has it yet, so it can still be changed, or sent.
                         (w.stage, w.grab) = (Stage::Writing, true);
                         w.note.clear();
@@ -342,7 +458,7 @@ impl App {
             }
         }
         if let Some(k) = send {
-            self.send(k, now);
+            self.send(k, now, false);
             let want = self.wishes.list[k].at;
             if !matches!(self.wishes.list[k].stage, Stage::Writing) {
                 let size = self.wishes.list[k].size(&paint);
@@ -355,6 +471,9 @@ impl App {
         for k in drop.into_iter().rev() {
             self.forget(k);
             busy = true;
+        }
+        if open_side {
+            self.toggle_side();
         }
         busy
     }
@@ -379,7 +498,7 @@ mod tests {
         let root = dir.clone();
         let size = vec2(1480.0, 920.0);
         // Echoes what's typed, as a prompt would, and says what it was given on Enter.
-        let script = "while read -r l; do echo \"GOT<$l>\"; done".to_string();
+        let script = "printf '\\033[?2004h'; while read -r l; do echo \"GOT<$l>\"; done".to_string();
         let mut h: Harness<'_, App> =
             Harness::builder().with_size(size).with_pixels_per_point(2.0).with_step_dt(1.0 / 60.0).wgpu().build_eframe(move |cc| App::new(cc, Some(root), None, Some(Some(script))));
         fn until(h: &mut Harness<'_, App>, what: &str, ok: impl Fn(&App) -> bool) {
@@ -418,7 +537,8 @@ mod tests {
         };
         // Left of the last device, in sight and on nothing.
         let empty = |h: &Harness<'_, App>| {
-            let taken: Vec<Rect> = h.state().scene.nodes.iter().map(|n| Rect::from_min_max(screen(h, n.rect.min), screen(h, n.rect.max)).expand(30.0)).collect();
+            let (nodes, wishes) = (h.state().scene.nodes.iter().map(|n| n.rect), h.state().wishes.list.iter().map(|w| w.rect));
+            let taken: Vec<Rect> = nodes.chain(wishes).map(|r| Rect::from_min_max(screen(h, r.min), screen(h, r.max)).expand(30.0)).collect();
             let spots = (0..400).map(|k| pos2(660.0 + (k % 20) as f32 * 20.0, 120.0 + (k / 20) as f32 * 30.0));
             spots.into_iter().find(|p| !taken.iter().any(|t| t.contains(*p))).unwrap()
         };
@@ -434,21 +554,48 @@ mod tests {
         assert_eq!(h.state().shared.lock().wishes[0].text, "touch x; t f r", "letters are text here, not shortcuts");
         shot(&mut h, "wish-nobody");
 
-        // An agent comes to the front. Now it goes out, once.
-        h.state_mut().side.pretend = Some("claude".into());
-        until(&mut h, "the agent", |a| a.side.agent().is_some());
-        let on = h.state().wishes.list[0].rect.center();
-        let on = screen(&h, on);
+        h.run_steps(60);
+        let w = &h.state().wishes.list[0];
+        assert!(w.unclaimed() && w.note == "no agent yet");
+
+        // Its prompt can go to an agent somewhere else.
+        let r = h.state().wishes.list[0].rect;
+        let copy = screen(&h, r.left_bottom()) + vec2(30.0, -9.0);
+        click(&mut h, copy, egui::PointerButton::Primary);
+        let w = &h.state().wishes.list[0];
+        assert!(w.unclaimed() && w.note == "prompt copied", "{}", w.note);
+
+        // Nobody has it, so it can still be changed.
+        let on = screen(&h, h.state().wishes.list[0].rect.center());
         click(&mut h, on, egui::PointerButton::Primary);
         assert!(h.state().wishes.typing, "nobody had it, so it can be changed");
         h.event(Event::Text(" blur".into()));
         h.step();
         shot(&mut h, "wish-writing");
         h.key_press(Key::Enter);
-        until(&mut h, "the message", |a| a.side.screen().contains("GOT<"));
+        h.run_steps(10);
+        assert!(h.state().wishes.list[0].unclaimed());
+        // A second one waits too.
+        let at = empty(&h);
+        click(&mut h, at, egui::PointerButton::Secondary);
+        say(&mut h, "a second thing");
+        h.run_steps(10);
+        assert!(h.state().wishes.list.len() == 2 && h.state().wishes.list[1].unclaimed());
+
+        // An agent comes to the front. Each goes out by itself, once, as a message of its own.
+        h.state_mut().side.pretend = Some("claude".into());
+        until(&mut h, "the messages", |a| a.side.screen().matches("GOT<").count() >= 2);
         h.run_steps(90);
-        assert_eq!(sent(&h), 1, "{}", h.state().side.screen());
+        let screen_now = h.state().side.screen();
+        assert_eq!(sent(&h), 2, "{screen_now}");
+        let got: Vec<&str> = screen_now.lines().filter(|l| l.contains("GOT<")).collect();
+        assert!(got.iter().any(|l| l.contains("touch x; t f r blur") && !l.contains("second")), "{screen_now}");
+        assert!(got.iter().any(|l| l.contains("a second thing") && !l.contains("blur")), "{screen_now}");
         shot(&mut h, "wish-waiting");
+        // The second is of no further use here.
+        let second = h.state().wishes.list[1].id;
+        h.state_mut().wishes.list.retain(|w| w.id != second);
+        h.state().shared.lock().wishes.retain(|w| w.id != second);
 
         // It becomes a file of this folder, right where it was.
         let at = h.state().wishes.list[0].at;
@@ -472,10 +619,10 @@ mod tests {
         let at = empty(&h);
         click(&mut h, at, egui::PointerButton::Secondary);
         say(&mut h, "a bloom pass");
-        until(&mut h, "the second message", |a| a.side.screen().matches("GOT<").count() == 2);
+        until(&mut h, "the third message", |a| a.side.screen().matches("GOT<").count() == 3);
         h.run_steps(60);
         let before: Vec<Rect> = h.state().scene.nodes.iter().map(|n| n.home).collect();
-        s.apply(&json!({ "do": "component", "id": 2, "path": "fx/bloom.js", "note": "goes with the other passes", "fresh": true }));
+        s.apply(&json!({ "do": "component", "id": 3, "path": "fx/bloom.js", "note": "goes with the other passes", "fresh": true }));
         h.run_steps(12);
         shot(&mut h, "wish-leaving");
         assert!(matches!(h.state().wishes.list[0].stage, Stage::Leaving { .. }));

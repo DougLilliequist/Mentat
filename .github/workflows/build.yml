@@ -58,7 +58,8 @@ jobs:
       - name: Tests without a window
         if: runner.os != 'Windows' && matrix.target != 'x86_64-apple-darwin'
         run: |
-          cargo test --release --locked --target ${{ matrix.target }} -- lang:: resolve:: layout:: route:: tree:: find:: mcp:: project:: term:: app::hand:: worktree::
+          # Everything but what opens a window (egui_kittest on a GPU): a new module is tested without being listed.
+          cargo test --release --locked --target ${{ matrix.target }} -- --skip app::tests:: --skip app::wish::tests::
       - name: Package
         shell: bash
         run: |

@@ -72,7 +72,13 @@ called on. A call through a value whose type isn't written down is left out rath
   isn't exported). A red pin on top is an import that leads nowhere.
 - **Dashed ghost**: the agent plans to write this file, and dashed cords are the ones it plans. It turns solid when the file exists.
 - **Updating**: a file that exists, in the agent's plan with a note (or a component placed on it), gets a dashed outline and
-  "updating" with that note, until the file is written. Then it says done, and fades.
+  shows that note, and the functions the agent named, in place of its code until the file is written.
+- **Updated**: while an agent's turn goes on, a file it changed shows what changed in place of its code: the note, the
+  functions it added, changed or removed, and the lines (`new byName() · changed draw() · +5 −1`). Only an agent's change does
+  this: with an agent in Mentat's terminal, one that called Mentat in the last two minutes, or the file in its plan or marks.
+  Your own saves, and a pull, show as code. The turn goes on while the agent says it is at work (a mark at work, files left in its
+  plan) and still calls Mentat; otherwise it is over once nothing has changed for 10 seconds. Then all of them dither back into
+  their code, with a bar beside each changed line for a minute. An open file always shows its code.
 - **Follow** (on at the start, L or Follow at the top to turn it off): when an agent starts work on a file (it marks the file, or plans a
   change to it with a note), the view goes to that file's level and frames it; it does the same for files as they change. When work
   starts in another git worktree of the project (an agent in a terminal of its own, on a branch of its own), Mentat opens that

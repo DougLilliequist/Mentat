@@ -29,6 +29,10 @@ Mentat draws a code base as a live node patch (eframe 0.36 for window, text and 
   on, `take_work` (`app/side.rs`) opens the worktree where work starts and follows its files (`due`, once it is read).
 - `app/welcome.rs` the first screen for someone new (no project linked before, `welcomed` not set): the MCP command for this
   binary, the keys, and a project to open. Again from the project menu.
+- `brief.rs` what a change was, from the text before and after: functions added, changed and removed, and lines. `app/briefs.rs`
+  keeps them for an agent's turn and shows them in place of the code (`thought` in app.rs). Only with a sign of an agent
+  (`by_agent` in `take_updates`): Mentat reflects an agent's thought, not a person's save. What the agent says (marks, plan,
+  calls on the link) keeps the turn on; `QUIET` is the fallback for one that says nothing.
 - `link.rs` the line between window and agent: a Unix socket, or on Windows a port on 127.0.0.1 with a key in a file. `mcp.rs` the stdio server; it analyses the project itself and only sends visual commands over the socket.
 
 ## Checks

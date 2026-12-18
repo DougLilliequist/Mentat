@@ -57,6 +57,8 @@ impl Mark {
 #[derive(Clone, Debug, Default)]
 pub struct Planned {
     pub note: String,
+    /// What it will change in a file that exists.
+    pub functions: Vec<String>,
     pub uses: Vec<String>,
     /// (emitter, event name).
     pub listens: Vec<(String, String)>,
@@ -96,6 +98,8 @@ pub struct State {
     pub plan: BTreeMap<String, Planned>,
     /// Goes up whenever the plan changes, so the patch knows to lay itself out again.
     pub plan_version: u64,
+    /// When an agent last called over the socket: its turn is still on.
+    pub heard: Option<std::time::Instant>,
     pub focus: Option<Focus>,
     /// What the person sees, published by the window.
     pub view: Value,
@@ -135,7 +139,7 @@ impl Shared {
                     .flatten()
                     .map(|n| {
                         let listens = n["listens"].as_array().into_iter().flatten().map(|l| (str_of(&l["to"]), str_of(&l["event"]))).collect();
-                        (str_of(&n["path"]), Planned { note: str_of(&n["note"]), uses: list(&n["uses"]), listens })
+                        (str_of(&n["path"]), Planned { note: str_of(&n["note"]), functions: list(&n["functions"]), uses: list(&n["uses"]), listens })
                     })
                     .filter(|(p, _)| !p.is_empty())
                     .collect();
@@ -169,7 +173,7 @@ impl Shared {
             .iter()
             .map(|(p, n)| {
                 let listens: Vec<Value> = n.listens.iter().map(|(t, e)| json!({ "to": t, "event": e })).collect();
-                json!({ "path": p, "note": n.note, "uses": n.uses, "listens": listens })
+                json!({ "path": p, "note": n.note, "functions": n.functions, "uses": n.uses, "listens": listens })
             })
             .collect();
         let wishes: Vec<Value> = s.wishes.iter().map(|w| json!({ "id": w.id, "text": w.text, "dir": w.dir, "with": w.with })).collect();
@@ -226,7 +230,14 @@ fn answer(read: impl std::io::Read, mut write: impl Write, shared: &Shared, key:
     }
     let reply = match serde_json::from_str::<Value>(&line) {
         Ok(cmd) if key.is_some_and(|k| cmd["key"] != k) => json!({ "error": "that is not this window's key" }),
-        Ok(cmd) => shared.apply(&cmd),
+        Ok(cmd) => {
+            // An agent's call, from outside: the window's own calls, a check driving it, and another window asking
+            // whether this one is there, are none.
+            if cmd["probe"] != true {
+                shared.lock().heard = Some(std::time::Instant::now());
+            }
+            shared.apply(&cmd)
+        }
         Err(e) => json!({ "error": e.to_string() }),
     };
     let _ = writeln!(write, "{reply}");
@@ -245,7 +256,7 @@ pub fn serve(root: &Path, shared: Shared, wake: impl Fn() + Send + 'static) -> O
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
     let path = socket_path(root);
-    if call(root, &json!({ "do": "look" })).is_some() {
+    if call(root, &json!({ "do": "look", "probe": true })).is_some() {
         return None; // another window already speaks for this project
     }
     // Only this user may steer the window or read what it shows.
@@ -285,7 +296,7 @@ pub fn call(root: &Path, cmd: &Value) -> Option<Value> {
 /// file, which is in the user's own folder.
 #[cfg_attr(unix, allow(dead_code))]
 fn serve_tcp(root: &Path, shared: Shared, wake: impl Fn() + Send + 'static) -> Option<Server> {
-    if call_tcp(root, &json!({ "do": "look" })).is_some() {
+    if call_tcp(root, &json!({ "do": "look", "probe": true })).is_some() {
         return None; // another window already speaks for this project
     }
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;

@@ -29,8 +29,12 @@ impl Hand {
         }
     }
 
+    fn name(root: &Path) -> String {
+        format!("arranged-{}.json", link::id(root))
+    }
+
     fn file(root: &Path) -> PathBuf {
-        home().join(format!("arranged-{}.json", link::id(root)))
+        home().join(Self::name(root))
     }
 
     pub fn load(root: &Path) -> Self {
@@ -57,7 +61,7 @@ impl Hand {
             return;
         }
         let _ = std::fs::create_dir_all(home());
-        let _ = std::fs::write(Self::file(root), self.text());
+        super::write_whole(&Self::name(root), self.text());
     }
 }
 

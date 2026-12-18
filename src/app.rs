@@ -10,6 +10,7 @@ mod map;
 mod mini;
 mod welcome;
 mod wish;
+mod briefs;
 
 use crate::gpu::{self, Box2, Cord as CordStyle, Frame, Wire2};
 use events::{APIS, EVENTS};
@@ -30,7 +31,6 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
 
 const HEADER: f32 = 48.0;
 const FOOTER: f32 = 34.0;
@@ -388,7 +388,7 @@ pub struct App {
     root: Option<PathBuf>,
     /// The other worktrees of the repository on screen.
     worktrees: Option<crate::worktree::Watch>,
-    updates: Option<Receiver<Update>>,
+    updates: Option<crate::project::Watch>,
     /// A graph that came in while this project was out of sight.
     fresh: Option<Arc<Graph>>,
     baking: Option<(usize, usize)>,
@@ -429,6 +429,8 @@ pub struct App {
     follow: bool,
     /// What agents were at work on at the last look; the view follows what is new in it.
     working: BTreeSet<String>,
+    /// What this turn of an agent's changed, shown in place of the code until it is over.
+    briefs: briefs::Briefs,
     /// Files to follow once the project on screen is read: work seen in it before it was.
     due: Vec<String>,
     /// The level the events level was opened from, to go back to.
@@ -526,7 +528,15 @@ fn save_setting(change: impl FnOnce(&mut serde_json::Value)) {
     // Read again first: another window may have saved since.
     let mut s = settings();
     change(&mut s);
-    let _ = std::fs::write(home().join("settings.json"), format!("{s:#}"));
+    write_whole("settings.json", format!("{s:#}"));
+}
+
+/// Writes one of Mentat's own files all at once: two windows, or a crash halfway, never leave half of it.
+fn write_whole(name: &str, text: String) {
+    let part = format!("{name}.{}.part", std::process::id());
+    if std::fs::write(home().join(&part), text).is_ok() && std::fs::rename(home().join(&part), home().join(name)).is_err() {
+        let _ = std::fs::remove_file(home().join(&part));
+    }
 }
 
 impl App {
@@ -572,6 +582,7 @@ impl App {
             pointed: BTreeSet::new(),
             follow: settings()["follow"] != false,
             working: BTreeSet::new(),
+            briefs: Default::default(),
             due: vec![],
             events_from: String::new(),
             waiting: None,
@@ -676,7 +687,7 @@ impl App {
         {
             let list: Vec<_> = self.projects.iter().map(|p| p.to_string_lossy()).collect();
             let _ = std::fs::create_dir_all(home());
-            let _ = std::fs::write(home().join("projects"), list.join("\n"));
+            write_whole("projects", list.join("\n"));
         }
         let wake = ctx.clone();
         self.server = link::serve(&root, self.shared.clone(), move || wake.request_repaint());
@@ -694,6 +705,8 @@ impl App {
     }
 
     fn take_updates(&mut self, now: f64, view: Rect) {
+        // What came in while the project was out of sight is old news: whoever wrote it, nobody is thinking it now.
+        let catch_up = self.fresh.is_some();
         let mut fresh = self.fresh.take();
         for u in self.updates.iter().flat_map(|r| r.try_iter()) {
             match u {
@@ -708,6 +721,20 @@ impl App {
             let changed = s.plan_version != self.plan_seen;
             (s.plan_version, changed || fresh.is_some(), s.focus.take())
         };
+        // An agent that talks to the window is still at its turn, also while no file changes. One that says it is still
+        // at work (a mark at work, files left in its plan) and was heard lately keeps the turn on; quiet is for one that says nothing.
+        let (heard, saying) = {
+            let s = self.shared.lock();
+            (s.heard, !s.plan.is_empty() || s.marks.values().any(|m| m.state == MarkState::Working))
+        };
+        let lately = heard.is_some_and(|t| t.elapsed().as_secs_f64() < briefs::LATELY);
+        if let Some(t) = heard {
+            self.briefs.stir(now - t.elapsed().as_secs_f64());
+        }
+        if saying && lately {
+            self.briefs.stir(now);
+        }
+        self.briefs.settle(now);
         if stale && (fresh.is_some() || self.baking.is_none()) {
             let first = self.baking.is_some();
             self.plan_seen = version;
@@ -721,6 +748,19 @@ impl App {
             }
             self.rebuild(view, now, first);
             let news = if first { vec![] } else { changes(&before, &self.graph) };
+            // Before the files that arrived leave the plan: what it said of them is the agent's thought.
+            if !catch_up && !news.is_empty() {
+                self.briefs.stir(now);
+                // A sign of an agent: one in front in the terminal, one that called the link lately, or the file in its plan or marks.
+                let agent = lately || self.side.agent().is_some();
+                let s = self.shared.lock();
+                let said = |p: &str| {
+                    let planned = s.plan.get(p);
+                    let marked = s.marks.get(p).is_some_and(|m| m.updating || m.state == MarkState::Working);
+                    (agent || planned.is_some() || marked).then(|| planned.map(|n| n.note.clone()).unwrap_or_default())
+                };
+                self.briefs.changed(&before, &self.graph, &news, said);
+            }
             self.mark_updates(&before, &news);
             let mut edited = vec![];
             for c in news {
@@ -817,8 +857,7 @@ impl App {
                 s.marks.insert(path.clone(), link::Mark { state: MarkState::Working, text: n.note.clone(), since: None, updating: true });
             }
         }
-        for c in news {
-            let (Change::Added(p) | Change::Edited(p) | Change::Broke(p) | Change::Mended(p)) = c else { continue };
+        for p in news.iter().filter_map(Change::written) {
             if let Some(m) = s.marks.get_mut(p).filter(|m| m.is_updating()) {
                 m.state = MarkState::Done;
                 m.since = None;
@@ -1427,6 +1466,8 @@ impl App {
         for (path, m) in &self.shared.lock().marks {
             (path, m.state.label(), &m.text).hash(&mut h);
         }
+        self.plan_seen.hash(&mut h);
+        self.briefs.key(ui.input(|i| i.time), &mut h);
         h.finish()
     }
 
@@ -1446,7 +1487,7 @@ impl App {
         let layer = ui.layer_id();
         let key = self.patch_key(ui, view, hover);
         let glyphs = ui.fonts(|f| f.font_atlas_fill_ratio());
-        let moving = stirring | self.age_marks(ui.ctx(), now);
+        let moving = stirring | self.age_marks(ui.ctx(), now) | self.briefs.tick(ui.ctx(), now);
         let afresh = self.probe.as_ref().is_some_and(|p| p.afresh.load(std::sync::atomic::Ordering::Relaxed));
         if !afresh && !moving && !self.kept.restless && key == self.kept.key && glyphs >= self.kept.glyphs {
             ui.ctx().graphics_mut(|g| {
@@ -1843,10 +1884,11 @@ impl App {
                     g.draw(&paint.with_clip_rect(body.intersect(paint.clip_rect())), body.min, crisp);
                 }
             }
+            let mut thinking = false;
             if FONT * z >= 5.0 && n.place == Place::Inside {
-                self.code(paint, n, r, z, p, dim);
+                thinking = self.thought(paint, n, (i, r, z), (p, dim), marks.get(&i), now);
             }
-            if let Some(m) = marks.get(&i) {
+            if let Some(m) = marks.get(&i).filter(|_| !thinking) {
                 // Readable from any height: this is the agent talking to the person.
                 let size = (8.0 * z).clamp(10.0, 13.0);
                 let line = |(path, m): &(String, link::Mark)| {
@@ -1892,11 +1934,70 @@ impl App {
         }
     }
 
-    fn code(&self, paint: &Painter, n: &Node, r: Rect, z: f32, p: &Palette, dim: f32) {
+    /// Where a device's code goes.
+    fn body(&self, r: Rect, z: f32) -> Rect {
+        Rect::from_min_max(r.min + vec2(0.0, (head(self.cam.zoom()) + BODY_PAD) * z), r.max - vec2(5.0, BODY_PAD * 0.5) * z)
+    }
+
+    /// The body of a file's device: its code, or while an agent's turn is on, what the change is about.
+    /// True when that is shown, so its mark needn't say it again below.
+    fn thought(&self, paint: &Painter, n: &Node, (i, r, z): (usize, Rect, f32), (p, dim): (&Palette, f32), marks: Option<&Vec<(String, link::Mark)>>, now: f64) -> bool {
+        // An open file is read: its code, always. So is one nothing is said of.
+        if self.open == Some(i) || n.folder.is_some() || (marks.is_none() && self.briefs.is_empty()) {
+            self.code(paint, n, (r, z), (p, dim), None);
+            return false;
+        }
+        // On a level apart, the device stands for its file.
+        let file = self.real(&n.id);
+        let planned = marks.and_then(|m| m.iter().find(|m| m.0 == file && m.1.is_updating()));
+        let phase = self.briefs.phase(&file, now);
+        let thought = match (planned, &phase) {
+            (Some((path, m)), _) => {
+                let functions = self.shared.lock().plan.get(path).filter(|p| !p.functions.is_empty()).map(|p| format!("in {}", crate::brief::few(&p.functions)));
+                Some(("updating", m.text.clone(), functions.unwrap_or_default()))
+            }
+            (None, Some(briefs::Phase::Summary(s))) => Some(("updated", s.note.clone(), s.brief.text.clone())),
+            _ => None,
+        };
+        let Some((label, note, line)) = thought else {
+            let changed = match &phase {
+                Some(briefs::Phase::Marked(s)) => Some(&s.brief.lines),
+                _ => None,
+            };
+            self.code(paint, n, (r, z), (p, dim), changed);
+            if let Some(briefs::Phase::Revealing(left)) = phase {
+                let body = self.body(r, z);
+                self.dots.fill(&paint.with_clip_rect(body.intersect(paint.clip_rect())), body, left, body_of(p, !n.problems.is_empty()));
+            }
+            return false;
+        };
+        let crisp = self.motion.crisp();
+        let body = self.body(r, z);
+        let clip = paint.with_clip_rect(body.intersect(paint.clip_rect()));
+        let x = r.left() + 20.0 * z;
+        let width = body.right() - x - 8.0 * z;
+        let mut y = body.top() + 2.0 * z;
+        let small = Ink::line(&clip, label, FONT * z * 0.85, mono, mix(p.bg, p.mute, dim));
+        let h = small.size_now().y;
+        small.draw(&clip, pos2(x, y), crisp);
+        y += h + 5.0 * z;
+        if !note.is_empty() {
+            let g = Ink::wrapped(&clip, note, FONT * z * 1.7, sans, mix(p.bg, p.fg, dim), width);
+            let h = g.size_now().y;
+            g.draw(&clip, pos2(x, y), crisp);
+            y += h + 6.0 * z;
+        }
+        if !line.is_empty() {
+            Ink::wrapped(&clip, line, FONT * z * 1.05, mono, mix(p.bg, p.fg, 0.75 * dim), width).draw(&clip, pos2(x, y), crisp);
+        }
+        true
+    }
+
+    fn code(&self, paint: &Painter, n: &Node, (r, z): (Rect, f32), (p, dim): (&Palette, f32), changed: Option<&BTreeSet<usize>>) {
         let crisp = self.motion.crisp();
         let (size, scale) = Ink::size(FONT * z);
         let Some(f) = &n.facts else { return };
-        let body = Rect::from_min_max(r.min + vec2(0.0, (head(self.cam.zoom()) + BODY_PAD) * z), r.max - vec2(5.0, BODY_PAD * 0.5) * z);
+        let body = self.body(r, z);
         let clip = paint.with_clip_rect(body.intersect(paint.clip_rect()));
         let pitch = LINE * z;
         let first = (n.scroll.y / LINE) as usize;
@@ -1918,6 +2019,10 @@ impl App {
                 let here = self.search.caret.is_some_and(|c| c.line == k) && self.open.is_some_and(|i| self.scene.nodes[i].id == n.id);
                 if here && wrong.is_none() {
                     clip.rect_filled(Rect::from_min_max(pos2(r.left() + 1.0, y), pos2(r.right() - 1.0, y + pitch)), CornerRadius::ZERO, mix(ground, p.fg, 0.07));
+                }
+                if changed.is_some_and(|c| c.contains(&k)) {
+                    // Changed in the last turn: a bar in the margin, as an editor has.
+                    clip.rect_filled(Rect::from_min_max(pos2(r.left() + 3.0 * z, y), pos2(r.left() + 5.0 * z, y + pitch)), CornerRadius::ZERO, p.fg);
                 }
                 let number = if here { p.fg } else if wrong.is_some() { p.bad } else { shade(p.mute, 0.55) };
                 let g = Ink::line(&clip, f.start + k + 1, FONT * z * 0.8, mono, number);
@@ -2692,6 +2797,59 @@ mod tests {
 
     fn broken(a: &App, p: &str) -> bool {
         a.scene.get(p).is_some_and(|n| !n.problems.is_empty())
+    }
+
+    /// An agent's turn: what it will change, what it changed, and the code again once it is over.
+    #[test]
+    fn thought_patterns() {
+        let dir = std::env::temp_dir().join(format!("mentat-thought-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let write = |p: &str, s: &str| std::fs::write(dir.join(p), s).unwrap();
+        let items = "export function load(url) {\n  return fetch(url).then((r) => r.json());\n}\n\nexport function draw(items, el) {\n  el.textContent = items.join(', ');\n}\n";
+        write("src/items.js", items);
+        write("src/main.js", "import { load, draw } from './items.js';\n\nload('/data.json').then((d) => draw(d, document.body));\n");
+        let mut h = window(&dir);
+        until(&mut h, "bake", |a| a.baking.is_none() && a.scene.get("src/items.js").is_some());
+        // A save with no sign of an agent (none in the terminal, none on the link, no plan): code, as it is.
+        write("src/main.js", "import { load, draw } from './items.js';\n\n// mine\nload('/data.json').then((d) => draw(d, document.body));\n");
+        until(&mut h, "the person's save", |a| a.whole.nodes.get("src/main.js").is_some_and(|n| n.facts.lines.len() == 4));
+        h.run_steps(10);
+        assert!(!h.state().briefs.has("src/main.js"), "a person's own save is no agent's thought");
+        let s = h.state().shared.clone();
+        s.apply(&json!({ "do": "focus", "paths": ["src/items.js"] }));
+        h.run_steps(150);
+
+        // Before: what the agent said it will do, in place of the code.
+        s.apply(&json!({ "do": "plan", "nodes": [{ "path": "src/items.js", "note": "Sorts the items by name before they are drawn", "functions": ["draw", "byName"] }] }));
+        h.run_steps(60);
+        shot(&mut h, "thought-planned");
+
+        // After: what it did, through the rest of the turn.
+        write("src/items.js", &items.replace("  el.textContent = items.join(', ');", "  el.textContent = items.sort(byName).join(', ');").replace("export function draw", "function byName(a, b) {\n  return a.name.localeCompare(b.name);\n}\n\nexport function draw"));
+        until(&mut h, "the summary", |a| a.briefs.has("src/items.js"));
+        h.run_steps(60);
+        let Some(briefs::Phase::Summary(b)) = h.state().briefs.phase("src/items.js", h.ctx.input(|i| i.time)) else { panic!() };
+        assert_eq!((b.note.as_str(), b.brief.text.as_str()), ("Sorts the items by name before they are drawn", "new byName() · changed draw() · +5 −1"));
+        shot(&mut h, "thought-summary");
+
+        // Quiet for a while: the turn is over, and the code comes back with the changed lines marked.
+        let now = h.ctx.input(|i| i.time);
+        h.state_mut().briefs.over_in(now, 0.1);
+        h.run_steps(20);
+        assert!(matches!(h.state().briefs.phase("src/items.js", h.ctx.input(|i| i.time)), Some(briefs::Phase::Revealing(_))));
+        shot(&mut h, "thought-revealing");
+        h.run_steps(60);
+        assert!(matches!(h.state().briefs.phase("src/items.js", h.ctx.input(|i| i.time)), Some(briefs::Phase::Marked(_))));
+        shot(&mut h, "thought-marked");
+
+        // A new file from the plan: its note goes with it, though it left the plan as it was written.
+        s.apply(&json!({ "do": "plan", "nodes": [{ "path": "src/sort.js", "note": "Orders by name" }] }));
+        h.run_steps(10);
+        write("src/sort.js", "export function byName(a, b) {\n  return a.name.localeCompare(b.name);\n}\n");
+        until(&mut h, "the new file's summary", |a| a.briefs.has("src/sort.js"));
+        let Some(briefs::Phase::Summary(b)) = h.state().briefs.phase("src/sort.js", h.ctx.input(|i| i.time)) else { panic!() };
+        assert_eq!((b.note.as_str(), b.brief.text.as_str()), ("Orders by name", "new byName() · +3 −0"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The whole loop as a person would see it, on a small project that changes underneath.

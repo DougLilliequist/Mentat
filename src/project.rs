@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -135,9 +135,35 @@ pub enum Update {
     Graph(Arc<Graph>),
 }
 
+/// What the window holds of a project it follows. Dropped, the thread, its watcher and the analysis go too,
+/// without waiting for a change there.
+pub struct Watch {
+    rx: Receiver<Update>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Watch {
+    pub fn try_iter(&self) -> std::sync::mpsc::TryIter<'_, Update> {
+        self.rx.try_iter()
+    }
+
+    #[cfg(test)]
+    pub fn recv_timeout(&self, t: Duration) -> Result<Update, RecvTimeoutError> {
+        self.rx.recv_timeout(t)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Follows `root` on a thread until the receiver is dropped. `wake` runs after each send.
-pub fn watch(root: &Path, check: Option<String>, wake: impl Fn() + Send + Sync + 'static) -> Receiver<Update> {
+pub fn watch(root: &Path, check: Option<String>, wake: impl Fn() + Send + Sync + 'static) -> Watch {
     let (tx, rx) = channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
     let mut project = Project::new(root);
     std::thread::spawn(move || {
         let (changes, changed) = channel();
@@ -177,6 +203,9 @@ pub fn watch(root: &Path, check: Option<String>, wake: impl Fn() + Send + Sync +
             let _ = ask.send(());
         }
         loop {
+            if stopped.load(Ordering::Relaxed) {
+                return;
+            }
             let mut dirty = match changed.recv_timeout(Duration::from_millis(250)) {
                 Ok(()) => {
                     // One save is several events, and a branch switch is thousands.
@@ -204,7 +233,7 @@ pub fn watch(root: &Path, check: Option<String>, wake: impl Fn() + Send + Sync +
             }
         }
     });
-    rx
+    Watch { rx, stop }
 }
 
 type Checks = BTreeMap<String, Vec<Problem>>;

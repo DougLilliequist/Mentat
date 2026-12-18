@@ -96,6 +96,16 @@ pub enum Change {
     Mended(String),
 }
 
+impl Change {
+    /// The file, if it is there after the change.
+    pub fn written(&self) -> Option<&String> {
+        match self {
+            Change::Added(p) | Change::Edited(p) | Change::Broke(p) | Change::Mended(p) => Some(p),
+            Change::Removed(_) => None,
+        }
+    }
+}
+
 /// What happened to the files between two graphs.
 pub fn changes(old: &Graph, new: &Graph) -> Vec<Change> {
     let mut out = vec![];

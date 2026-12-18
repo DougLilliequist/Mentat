@@ -439,6 +439,15 @@ impl Term {
         }
     }
 
+    /// Whether the program in front takes a paste as a paste, and the screen as a number that changes with it.
+    pub fn screen_state(&self) -> (bool, u64) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let emu = self.emu.lock();
+        let mut h = DefaultHasher::new();
+        screen(&emu).hash(&mut h);
+        (emu.mode().contains(TermMode::BRACKETED_PASTE), h.finish())
+    }
+
     pub fn enter(&self) {
         self.send(b"\r".to_vec());
     }
@@ -446,19 +455,20 @@ impl Term {
     /// How often something is on the screen, however it's wrapped or framed there.
     pub fn count(&self, what: &str) -> usize {
         let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-        let emu = self.emu.lock();
-        let all = emu.bounds_to_string(Point::new(Line(0), Column(0)), Point::new(emu.bottommost_line(), emu.last_column()));
         // Claude Code folds a long paste into a label.
-        let all = plain(&all);
+        let all = plain(&screen(&self.emu.lock()));
         all.matches(&plain(what)).count() + all.matches("Pastedtext").count()
     }
 
     #[cfg(test)]
     pub fn text(&self) -> String {
-        let emu = self.emu.lock();
-        let (a, b) = (Point::new(Line(0), Column(0)), Point::new(emu.bottommost_line(), emu.last_column()));
-        emu.bounds_to_string(a, b)
+        screen(&self.emu.lock())
     }
+}
+
+/// All of the screen and what scrolled off it, as text.
+fn screen(emu: &Emulator<Ear>) -> String {
+    emu.bounds_to_string(Point::new(Line(0), Column(0)), Point::new(emu.bottommost_line(), emu.last_column()))
 }
 
 impl Drop for Term {

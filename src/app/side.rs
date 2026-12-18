@@ -121,7 +121,7 @@ pub struct Desk {
     shared: Shared,
     server: Option<Server>,
     pub root: Option<PathBuf>,
-    updates: Option<Receiver<Update>>,
+    updates: Option<crate::project::Watch>,
     /// What came in meanwhile.
     pub fresh: Option<Arc<Graph>>,
     baking: Option<(usize, usize)>,
@@ -149,6 +149,7 @@ pub struct Desk {
     log: Vec<(f64, &'static str, String)>,
     hand: hand::Hand,
     wishes: wish::Wishes,
+    briefs: super::briefs::Briefs,
 }
 
 impl App {
@@ -182,6 +183,7 @@ impl App {
         swap(&mut self.log, &mut d.log);
         swap(&mut self.hand, &mut d.hand);
         swap(&mut self.wishes, &mut d.wishes);
+        swap(&mut self.briefs, &mut d.briefs);
         self.drag = None;
         let cam = d.cam.replace(self.fly.take().unwrap_or(self.cam));
         self.cam = cam.unwrap_or(Cam { center: Pos2::ZERO, span: 1.0 });

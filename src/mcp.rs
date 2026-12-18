@@ -129,14 +129,18 @@ impl Server {
             }
             "mark" => {
                 let raw = args["path"].as_str().ok_or("`path` is missing")?;
-                // A planned file can be marked before it exists.
-                let path = find(&g, &root, raw).unwrap_or_else(|_| tidy(&root, raw));
+                // A folder is marked as a whole; a planned file can be marked before it exists.
+                let path = place(&g, &root, raw).unwrap_or_else(|_| tidy(&root, raw));
                 let state = args["state"].as_str().unwrap_or("note");
-                let now = send(&root, json!({ "do": "mark", "path": path, "state": state, "text": args["text"] }))?;
-                let planned = now["plan"].as_array().into_iter().flatten().any(|n| n["path"] == path.as_str());
-                if !g.nodes.contains_key(&path) && !planned {
-                    return Err(format!("{path} is neither on the patch nor in the plan, so the mark won't show until it exists"));
+                let known = g.nodes.contains_key(&path) || g.nodes.keys().any(|k| crate::tree::within(&path, k));
+                // Anything else would stay until `clear`, on nothing. Taking a mark off is always fine.
+                if !known && state != "none" {
+                    let now = send(&root, json!({ "do": "look" }))?;
+                    if !now["plan"].as_array().into_iter().flatten().any(|n| n["path"] == path.as_str()) {
+                        return Err(format!("{path} is neither on the patch nor in the plan, so it wasn't marked; plan it first if it is new"));
+                    }
                 }
+                send(&root, json!({ "do": "mark", "path": path, "state": state, "text": args["text"] }))?;
                 Ok(format!("Marked {path} as {state}."))
             }
             "plan" => plan(&g, &root, args),
@@ -448,7 +452,7 @@ fn plan(g: &Graph, root: &Path, args: &Value) -> Result<String, String> {
         for l in n["listens"].as_array().into_iter().flatten() {
             listens.push(json!({ "to": resolve(l["to"].as_str().unwrap_or(""))?, "event": l["event"] }));
         }
-        nodes.push(json!({ "path": path, "note": n["note"], "uses": uses, "listens": listens }));
+        nodes.push(json!({ "path": path, "note": n["note"], "functions": n["functions"], "uses": uses, "listens": listens }));
     }
     let s = send(root, json!({ "do": "plan", "nodes": nodes }))?;
     if nodes.is_empty() {
@@ -483,10 +487,11 @@ fn tools() -> Value {
             "state": { "type": "string", "enum": ["working", "review", "done", "note", "none"] },
             "text": { "type": "string", "description": "A few words." },
         }), &["path", "state"], false),
-        tool("plan", "Show what you are about to build. Files that don't exist yet appear as dashed ghosts with dashed cords, and turn solid when you write them. List existing files you will change too, with a note: they show as updating, with the note, until you write them. Replaces the previous plan; an empty list removes it.", json!({
+        tool("plan", "Show what you are about to build. Files that don't exist yet appear as dashed ghosts with dashed cords, and turn solid when you write them. List existing files you will change too, with a note and the functions you will change: the person sees that in place of the file's code while you work, then what you changed, until your turn is over. Replaces the previous plan; an empty list removes it.", json!({
             "nodes": { "type": "array", "items": { "type": "object", "properties": {
                 "path": { "type": "string" },
-                "note": { "type": "string", "description": "What the file is for, in one sentence. Shown inside the ghost." },
+                "note": { "type": "string", "description": "One sentence: for a new file what it is for, for one that exists what you will change. Shown in its box." },
+                "functions": { "type": "array", "items": { "type": "string" }, "description": "In a file that exists: the functions you will change or add." },
                 "uses": { "type": "array", "items": { "type": "string" }, "description": "Files it will import." },
                 "listens": { "type": "array", "items": { "type": "object", "properties": {
                     "to": { "type": "string", "description": "The file that emits." },
@@ -549,6 +554,20 @@ mod tests {
         assert!(!failed && t.contains("src/blur.js"), "{t}");
         assert_eq!(shared.lock().plan["src/blur.js"].uses, ["src/a.js"]);
         assert_eq!(shared.lock().placed.len(), 1);
+        // A folder is marked as one; a mark on nothing is refused, and taking one off never is.
+        assert!(!call("mark", json!({ "path": "src", "state": "working" })).1);
+        assert!(shared.lock().marks.contains_key("src"));
+        let (t, failed) = call("mark", json!({ "path": "src/gone.js", "state": "working" }));
+        assert!(failed && !shared.lock().marks.contains_key("src/gone.js"), "{t}");
+        let left = shared.lock().marks["src"].clone();
+        shared.lock().marks.insert("src/gone.js".into(), left);
+        assert!(!call("mark", json!({ "path": "src/gone.js", "state": "none" })).1);
+        assert!(!shared.lock().marks.contains_key("src/gone.js"));
+        // The calls above were an agent's; another window asking whether this one is there is none.
+        assert!(shared.lock().heard.is_some());
+        shared.lock().heard = None;
+        assert!(link::serve(&dir, link::Shared::default(), || {}).is_none(), "one window for a project");
+        assert!(shared.lock().heard.is_none());
         assert!(!call("clear", json!({})).1);
         assert!(shared.lock().marks.is_empty() && shared.lock().plan.is_empty());
         drop(server);
