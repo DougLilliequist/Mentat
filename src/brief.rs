@@ -4,10 +4,11 @@
 use crate::lang::Facts;
 use std::collections::BTreeSet;
 
-/// Lines of the middle part above which the two are not compared line by line: all of it counts as changed.
-const COMPARED: usize = 3000;
-/// And the most cells of the table that compares them: it runs between two frames, for up to a dozen files.
-const CELLS: usize = 250_000;
+/// The most lines added and taken away that are found one by one; a bigger change counts as changed all through. The cost
+/// grows with the change, not with the file: it runs between two frames, for up to a dozen files.
+const EDITS: usize = 1000;
+/// And the most lines compared, which a long file reaches with fewer edits.
+const WORK: usize = 4_000_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Brief {
@@ -22,30 +23,60 @@ fn diff(old: &[&str], new: &[&str]) -> (Vec<usize>, Vec<usize>) {
     let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| a == b).count();
     let (a, b) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
-    if a.len().max(b.len()) > COMPARED || a.len() * b.len() > CELLS {
-        return ((head..head + b.len()).collect(), (head..head + a.len()).collect());
-    }
-    // The longest run in common, as a table from the ends.
-    let w = b.len() + 1;
-    let mut t = vec![0u16; (a.len() + 1) * w];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            t[i * w + j] = if a[i] == b[j] { t[(i + 1) * w + j + 1] + 1 } else { t[(i + 1) * w + j].max(t[i * w + j + 1]) };
+    let (added, removed) = myers(a, b).unwrap_or_else(|| ((0..b.len()).collect(), (0..a.len()).collect()));
+    (added.into_iter().map(|j| head + j).collect(), removed.into_iter().map(|i| head + i).collect())
+}
+
+/// Myers' shortest edit: for each count of edits `d`, how far along `a` each diagonal `k = x - y` gets. `None` past `EDITS`.
+fn myers(a: &[&str], b: &[&str]) -> Option<(Vec<usize>, Vec<usize>)> {
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    // Per `d`, the furthest x on each diagonal from -d to d, at `k + d`.
+    let mut trace: Vec<Vec<u32>> = vec![];
+    let at = |v: &Vec<u32>, d: isize, k: isize| v[(k + d) as usize] as isize;
+    let most = EDITS.min(WORK / (a.len() + b.len()).max(1)) as isize;
+    for d in 0..=(n + m).min(most) {
+        let mut v = vec![0u32; 2 * d as usize + 1];
+        for k in (-d..=d).step_by(2) {
+            let mut x = match trace.last() {
+                None => 0,
+                Some(p) if k == -d || (k != d && at(p, d - 1, k - 1) < at(p, d - 1, k + 1)) => at(p, d - 1, k + 1),
+                Some(p) => at(p, d - 1, k - 1) + 1,
+            };
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                (x, y) = (x + 1, y + 1);
+            }
+            v[(k + d) as usize] = x as u32;
+            if x >= n && y >= m {
+                trace.push(v);
+                return Some(back(&trace, n, m));
+            }
         }
+        trace.push(v);
     }
+    None
+}
+
+/// From the end back to the start: each step of `d` was one line added (down) or taken away (right).
+fn back(trace: &[Vec<u32>], n: isize, m: isize) -> (Vec<usize>, Vec<usize>) {
+    let at = |d: usize, k: isize| trace[d][(k + d as isize) as usize] as isize;
     let (mut added, mut removed) = (vec![], vec![]);
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
-        if i < a.len() && j < b.len() && a[i] == b[j] {
-            (i, j) = (i + 1, j + 1);
-        } else if j < b.len() && (i == a.len() || t[i * w + j + 1] >= t[(i + 1) * w + j]) {
-            added.push(head + j);
-            j += 1;
+    let (mut x, mut y) = (n, m);
+    for d in (1..trace.len()).rev() {
+        let (k, e) = (x - y, d as isize);
+        let down = k == -e || (k != e && at(d - 1, k - 1) < at(d - 1, k + 1));
+        let pk = if down { k + 1 } else { k - 1 };
+        let px = at(d - 1, pk);
+        let py = px - pk;
+        if down {
+            added.push(py as usize);
         } else {
-            removed.push(head + i);
-            i += 1;
+            removed.push(px as usize);
         }
+        (x, y) = (px, py);
     }
+    added.reverse();
+    removed.reverse();
     (added, removed)
 }
 
@@ -107,6 +138,19 @@ mod tests {
         assert_eq!(diff(&lines("a\nb\nc"), &lines("a\nc")), (vec![], vec![1]));
         // Two places apart: what is between them is not counted.
         assert_eq!(diff(&lines("a\nb\nc\nd\ne"), &lines("A\nb\nc\nd\nE")), (vec![0, 4], vec![0, 4]));
+        assert_eq!(diff(&lines("a\nb"), &lines("x\ny\nz")), (vec![0, 1, 2], vec![0, 1]));
+        // A long file, changed near both ends: only those lines, however far apart.
+        let long: Vec<String> = (0..900).map(|i| format!("line {i}")).collect();
+        let mut changed = long.clone();
+        changed.insert(5, "import x;".into());
+        changed[851] = "edited".into();
+        changed.remove(880);
+        let (old, new): (Vec<&str>, Vec<&str>) = (long.iter().map(String::as_str).collect(), changed.iter().map(String::as_str).collect());
+        assert_eq!(diff(&old, &new), (vec![5, 851], vec![850, 879]));
+        // A change past what is counted line by line: all of the middle.
+        let other: Vec<String> = (0..900).map(|i| format!("other {i}")).collect();
+        let other: Vec<&str> = other.iter().map(String::as_str).collect();
+        assert_eq!(diff(&old, &other).0.len(), 900);
     }
 
     #[test]

@@ -194,6 +194,15 @@ pub fn user_home() -> Option<PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
 }
 
+/// A path as people write it: `~/code/x`, not the home folder's whole path, which also names the user on a shared screen.
+pub fn shown(p: &Path) -> String {
+    let home = user_home().map(|h| h.canonicalize().unwrap_or(h));
+    match home.as_deref().and_then(|h| p.strip_prefix(h).ok()) {
+        Some(rest) => std::path::Path::new("~").join(rest).to_string_lossy().into_owned(),
+        None => p.to_string_lossy().into_owned(),
+    }
+}
+
 /// Stands for a project in the name of a file. Short and stable: a socket path can't exceed about 100 bytes.
 pub fn id(root: &Path) -> String {
     let mut h: u64 = 0xcbf29ce484222325;

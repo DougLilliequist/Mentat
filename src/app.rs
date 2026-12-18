@@ -11,6 +11,8 @@ mod mini;
 mod welcome;
 mod wish;
 mod briefs;
+#[cfg(test)]
+mod film;
 
 use crate::gpu::{self, Box2, Cord as CordStyle, Frame, Wire2};
 use events::{APIS, EVENTS};
@@ -1949,16 +1951,8 @@ impl App {
         }
         // On a level apart, the device stands for its file.
         let file = self.real(&n.id);
-        let planned = marks.and_then(|m| m.iter().find(|m| m.0 == file && m.1.is_updating()));
         let phase = self.briefs.phase(&file, now);
-        let thought = match (planned, &phase) {
-            (Some((path, m)), _) => {
-                let functions = self.shared.lock().plan.get(path).filter(|p| !p.functions.is_empty()).map(|p| format!("in {}", crate::brief::few(&p.functions)));
-                Some(("updating", m.text.clone(), functions.unwrap_or_default()))
-            }
-            (None, Some(briefs::Phase::Summary(s))) => Some(("updated", s.note.clone(), s.brief.text.clone())),
-            _ => None,
-        };
+        let thought = self.thinking(&file, marks, &phase);
         let Some((label, note, line)) = thought else {
             let changed = match &phase {
                 Some(briefs::Phase::Marked(s)) => Some(&s.brief.lines),
@@ -1991,6 +1985,28 @@ impl App {
             Ink::wrapped(&clip, line, FONT * z * 1.05, mono, mix(p.bg, p.fg, 0.75 * dim), width).draw(&clip, pos2(x, y), crisp);
         }
         true
+    }
+
+    /// What a file's device says in place of its code, if anything: a label, the agent's note, and a line under it.
+    fn thinking(&self, file: &str, marks: Option<&Vec<(String, link::Mark)>>, phase: &Option<briefs::Phase>) -> Option<(&'static str, String, String)> {
+        let working = marks.and_then(|m| m.iter().find(|m| m.0 == file && m.1.state == MarkState::Working));
+        // What the plan says of a file at work, before it is written. The agent's own mark on a planned file is the same
+        // thought, until this turn writes the file and the summary takes its place.
+        let planned = working.and_then(|(path, m)| {
+            let s = self.shared.lock();
+            let plan = s.plan.get(path).filter(|p| !p.note.is_empty());
+            let written = matches!(phase, Some(briefs::Phase::Summary(_) | briefs::Phase::Revealing(_)));
+            if !m.updating && (plan.is_none() || written) {
+                return None;
+            }
+            let functions = plan.filter(|p| !p.functions.is_empty()).map(|p| format!("in {}", crate::brief::few(&p.functions)));
+            Some(("updating", plan.map_or_else(|| m.text.clone(), |p| p.note.clone()), functions.unwrap_or_default()))
+        });
+        match (planned, phase) {
+            (Some(t), _) => Some(t),
+            (None, Some(briefs::Phase::Summary(s))) => Some(("updated", s.note.clone(), s.brief.text.clone())),
+            _ => None,
+        }
     }
 
     fn code(&self, paint: &Painter, n: &Node, (r, z): (Rect, f32), (p, dim): (&Palette, f32), changed: Option<&BTreeSet<usize>>) {
@@ -2292,7 +2308,7 @@ impl App {
                 }
             },
             None if self.pointed.len() > 1 => format!("{} selected", self.pointed.len()),
-            None => self.root.as_ref().map(|r| r.to_string_lossy().into_owned()).unwrap_or_default(),
+            None => self.root.as_deref().map(link::shown).unwrap_or_default(),
         };
         let bad = self.open.is_none() && hover.is_some_and(|i| !self.scene.nodes[i].problems.is_empty());
         paint.text(pos2(view.left() + MARGIN, y), Align2::LEFT_CENTER, left, mono(11.0), if bad { p.bad } else { p.mute });
@@ -2845,6 +2861,18 @@ mod tests {
         s.apply(&json!({ "do": "plan", "nodes": [{ "path": "src/items.js", "note": "Sorts the items by name before they are drawn", "functions": ["draw", "byName"] }] }));
         h.run_steps(60);
         shot(&mut h, "thought-planned");
+        let says = |h: &Harness<'_, App>| {
+            let a = h.state();
+            let marks: BTreeMap<String, Vec<(String, link::Mark)>> = [(String::new(), a.shared.lock().marks.clone().into_iter().collect())].into();
+            let phase = a.briefs.phase("src/items.js", h.ctx.input(|i| i.time));
+            a.thinking("src/items.js", marks.get(""), &phase).map(|t| (t.0, t.1, t.2))
+        };
+        let planned = Some(("updating", "Sorts the items by name before they are drawn".to_string(), "in draw(), byName()".to_string()));
+        assert_eq!(says(&h), planned);
+        // The agent marks the file itself: still what its plan says of it.
+        s.apply(&json!({ "do": "mark", "path": "src/items.js", "state": "working", "text": "sorting" }));
+        h.run_steps(5);
+        assert_eq!(says(&h), planned);
 
         // After: what it did, through the rest of the turn.
         write("src/items.js", &items.replace("  el.textContent = items.join(', ');", "  el.textContent = items.sort(byName).join(', ');").replace("export function draw", "function byName(a, b) {\n  return a.name.localeCompare(b.name);\n}\n\nexport function draw"));
@@ -2852,6 +2880,7 @@ mod tests {
         h.run_steps(60);
         let Some(briefs::Phase::Summary(b)) = h.state().briefs.phase("src/items.js", h.ctx.input(|i| i.time)) else { panic!() };
         assert_eq!((b.note.as_str(), b.brief.text.as_str()), ("Sorts the items by name before they are drawn", "new byName() · changed draw() · +5 −1"));
+        assert_eq!(says(&h).map(|t| t.0), Some("updated"), "written: what it did, though its own mark is still at work");
         shot(&mut h, "thought-summary");
 
         // Quiet for a while: the turn is over, and the code comes back with the changed lines marked.
