@@ -37,7 +37,8 @@ window says what a mentat would (Thinking, Computing, Plans within plans…), on
 Above the top level is **the map**: the whole project at once, as in an RTS. Folders are regions, one inside the other, and files are
 buildings, as big as they are long. Drag, scroll, or hold the pointer at the edge of the window to move over it. Click a building for
 what it imports and what imports it; double-click a region to go down into that folder, or a building to go to it. U, Esc at the top,
-zooming right out there, or Map in the breadcrumb go up to it; Esc on the map goes back down to where you were.
+zooming right out there, or Map in the breadcrumb go up to it; Esc, or Back beside Map, goes back down to where you were. A drag
+stops at the map's end, so the view can't get lost in the empty space past it.
 
 The patch shows one folder at a time. A folder inside it is one device, with a tile per file; double-click or zoom right in to enter,
 Esc, U, the breadcrumb or zooming right out to leave. A cord between folders stands for every import between them, and gets thicker
@@ -231,11 +232,14 @@ Mentat is MIT licensed (`LICENSE`). It ships Geist Mono and Host Grotesk under t
 ## Limits
 
 - Reads JS, TS, Svelte (scripts, not templates), Rust, Python, Go, C, C++, CUDA, C#, Java, Kotlin, Scala, Swift, PHP, Ruby,
-  GDScript and Godot scenes, Verse, assembly (includes and global symbols), and shaders (WGSL, GLSL, HLSL, Metal: includes and
-  brackets only). Nothing to install: the grammars are built in.
+  GDScript and Godot scenes, Verse, assembly (includes and global symbols), shaders (WGSL, GLSL, HLSL, Metal: includes and
+  brackets only), and style sheets (CSS, SCSS, Sass, Less: `@import`, `@use`, `@forward`, and the code that imports them).
+  Nothing to install: the grammars are built in.
 - Go wires by package (go.mod), C and C++ by `#include` (next to the file, then `include`, `src` and `lib` above it), and the typed
   languages (C#, Java, Kotlin, Scala, Swift, PHP, Ruby, GDScript, Verse) by the types a file names and the files that declare them.
-  Godot's `res://` starts at `project.godot`. No build system is read: a path set only in a Makefile or CMake is not seen.
+  Godot's `res://` starts at `project.godot`. Sass finds partials (`_name.scss`, `_index.scss`) next to the file, then from the
+  folders above it. No build system is read: a path set only in a Makefile, CMake or a Sass load path is not seen, and a style
+  sheet's import that isn't found is never red. HTML is not read, so a sheet only a `<link>` uses has no cords.
 - Syntax errors are red in every language with a grammar, except C, C++, CUDA, Swift and Kotlin, whose grammars misread valid code
   (macros, newer syntax). Function levels are JS, TS and Rust only.
 - Events pair by name (`emit('x')` with `on('x')`), narrowed by where the listener's object was imported from. Names built at

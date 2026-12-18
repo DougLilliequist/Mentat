@@ -2237,6 +2237,28 @@ impl App {
                     x = paint.text(pos2(x + 8.0, y), Align2::LEFT_CENTER, "/", mono(11.0), p.mute).right() + 8.0;
                 }
             }
+            // The map is easy to get lost in: the way back is always there, in a box.
+            if self.map.is_some() {
+                let name = match self.level.as_str() {
+                    "" => self.project_name(),
+                    l if events::apart(l) => Filter::of_level(l).map_or("", Filter::label).to_string(),
+                    l => l.to_string(),
+                };
+                let text = format!("Back to {name}");
+                let word = paint.layout_no_wrap(text.clone(), sans(13.0), Color32::PLACEHOLDER);
+                let keys = paint.layout_no_wrap("Esc".into(), mono(11.0), Color32::PLACEHOLDER);
+                let inner = Rect::from_min_size(pos2(x + 16.0, y - word.size().y * 0.5), vec2(word.size().x + 10.0 + keys.size().x, word.size().y));
+                let r = inner.expand2(vec2(9.0, 5.0));
+                let res = ui.interact(r, ui.id().with("off the map"), Sense::click());
+                res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &text));
+                paint.rect_filled(r, CornerRadius::ZERO, p.bg);
+                paint.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, if res.hovered() { p.fg } else { p.mute }), egui::StrokeKind::Inside);
+                paint.galley_with_override_text_color(inner.min, word, p.fg);
+                paint.galley_with_override_text_color(pos2(inner.right() - keys.size().x, y - keys.size().y * 0.5), keys, p.mute);
+                if res.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    go = Some(Some(self.level.clone()));
+                }
+            }
             match go {
                 Some(Some(level)) => self.goto(&level, view, now),
                 Some(None) => self.open_map(view),
@@ -3917,6 +3939,18 @@ exec cat"#;
         }
         assert!(h.state().map.is_some());
         h.key_press(Key::Escape);
+        h.run_steps(90);
+        assert_eq!((h.state().map.is_none(), h.state().level.as_str()), (true, level.as_str()));
+
+        // Lost on the map: the button goes back down too.
+        h.key_press(Key::U);
+        h.run_steps(60);
+        assert!(h.state().map.is_some());
+        h.state_mut().cam.center += vec2(5000.0, 5000.0);
+        h.run_steps(5);
+        shot(&mut h, "map-lost");
+        let back = h.get_by_label(&format!("Back to {}", h.state().project_name())).rect().center();
+        click(&mut h, back, 1);
         h.run_steps(90);
         assert_eq!((h.state().map.is_none(), h.state().level.as_str()), (true, level.as_str()));
         std::fs::remove_dir_all(&dir).ok();

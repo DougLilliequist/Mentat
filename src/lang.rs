@@ -29,6 +29,11 @@ pub enum Lang {
     GdScript,
     GdScene,
     Verse,
+    Css,
+    /// `.scss`; `.sass`, its older form without braces, is `Sass`.
+    Scss,
+    Sass,
+    Less,
     /// Not a file: an outside service on the API level, its lines the ways the project calls it.
     Service,
 }
@@ -59,6 +64,10 @@ impl Lang {
             "gd" => Lang::GdScript,
             "tscn" | "tres" => Lang::GdScene,
             "verse" => Lang::Verse,
+            "css" | "pcss" | "postcss" => Lang::Css,
+            "scss" => Lang::Scss,
+            "sass" => Lang::Sass,
+            "less" => Lang::Less,
             _ => return None,
         })
     }
@@ -86,13 +95,22 @@ impl Lang {
             Lang::GdScript => "GDScript",
             Lang::GdScene => "Godot scene",
             Lang::Verse => "Verse",
+            Lang::Css => "CSS",
+            Lang::Scss => "SCSS",
+            Lang::Sass => "Sass",
+            Lang::Less => "Less",
             Lang::Service => "Service",
         }
     }
 
     /// Languages that serve or call web APIs: not shaders, C, assembly or game scripts.
     pub fn speaks_http(self) -> bool {
-        !matches!(self, Lang::Shader | Lang::C | Lang::Cpp | Lang::Cuda | Lang::Asm | Lang::GdScript | Lang::GdScene | Lang::Verse | Lang::Service)
+        !matches!(self, Lang::Shader | Lang::C | Lang::Cpp | Lang::Cuda | Lang::Asm | Lang::GdScript | Lang::GdScene | Lang::Verse | Lang::Service) && !self.is_style()
+    }
+
+    /// Style sheets: they import each other, and code imports them; nothing else ties them.
+    pub fn is_style(self) -> bool {
+        matches!(self, Lang::Css | Lang::Scss | Lang::Sass | Lang::Less)
     }
 
     /// A syntax error the parser finds is one the compiler finds too. Not so for C and C++, whose macros a parser
@@ -297,6 +315,7 @@ pub fn analyze(lang: Lang, src: &str) -> Facts {
         Lang::Asm => w.asm(),
         Lang::GdScene => w.scene(),
         Lang::Verse => w.verse(),
+        Lang::Css | Lang::Scss | Lang::Sass | Lang::Less => w.style(),
         Lang::Svelte => {
             let blocks = script_blocks(src);
             // A component is its own default export; its script's exports are props or module exports.
@@ -379,7 +398,7 @@ impl<'a> Walk<'a> {
             Lang::Swift => tree_sitter_swift::LANGUAGE,
             Lang::Scala => tree_sitter_scala::LANGUAGE,
             Lang::GdScript => tree_sitter_gdscript::LANGUAGE,
-            Lang::Shader | Lang::Asm | Lang::GdScene | Lang::Verse | Lang::Service => return,
+            Lang::Shader | Lang::Asm | Lang::GdScene | Lang::Verse | Lang::Css | Lang::Scss | Lang::Sass | Lang::Less | Lang::Service => return,
         };
         if p.set_language(&language.into()).is_err() || p.set_included_ranges(ranges).is_err() {
             return;
@@ -1071,6 +1090,38 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// A style sheet: what it imports. `@import "a.css" screen;`, `@import url(a.css);`, Sass's `@import 'a', 'b';`,
+    /// `@use "a" as b;` and `@forward "a";`, Less's `@import (reference) "a";`. Sass's own modules (`sass:math`), other
+    /// sites and packages (`~pkg`) are no file here. No errors: without the build's load paths, a miss proves nothing.
+    fn style(&mut self) {
+        for (i, line) in self.lines.iter().enumerate() {
+            let mut t = line.text.clone();
+            for s in line.spans.iter().filter(|s| s.2 == Tok::Comment).rev() {
+                t.replace_range(s.0..s.1, "");
+            }
+            let t = t.trim_start();
+            let Some((word, rest)) = ["@import", "@use", "@forward"].iter().find_map(|w| t.strip_prefix(w).map(|r| (*w, r))) else { continue };
+            if !rest.starts_with(char::is_whitespace) && !rest.starts_with(['"', '\'', '(']) && !rest.starts_with("url(") {
+                continue;
+            }
+            let mut rest = rest.trim_start();
+            // Less's options.
+            if let Some(after) = rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+                rest = after.1.trim_start();
+            }
+            let pieces: Vec<&str> = if word == "@import" { rest.split(',').collect() } else { vec![rest] };
+            for piece in pieces {
+                let p = piece.trim_start();
+                let p = p.strip_prefix("url(").unwrap_or(p).trim_start();
+                let spec: String = p.trim_start_matches(['"', '\'']).chars().take_while(|c| !matches!(c, '"' | '\'' | ')' | ';' | ' ' | '\t')).collect();
+                let outside = spec.starts_with("sass:") || spec.starts_with('~') || spec.contains("://") || spec.starts_with("//") || spec.contains("#{");
+                if !spec.is_empty() && !outside {
+                    self.imports.push(Import { spec, names: vec![], kind: ImportKind::Soft, line: i + 1 });
+                }
+            }
+        }
+    }
+
     /// GDScript: every `res://` path it names (`preload`, `load`, `extends "…"`), its `class_name`, which every script
     /// can use by name, and the names it uses.
     fn gdscript(&mut self, n: Node) {
@@ -1302,7 +1353,8 @@ pub fn highlight(lang: Lang, src: &str) -> Vec<Line> {
                     let asm = lang == Lang::Asm && (c == ';' || (c == '#' && rest[1..].chars().next().is_none_or(char::is_whitespace)));
                     // PHP has `#` comments too, apart from its `#[Attribute]`.
                     let php = lang == Lang::Php && c == '#' && !rest.starts_with("#[");
-                    if (hash && c == '#') || (!hash && rest.starts_with("//")) || asm || php {
+                    // In plain CSS, `//` is part of a URL: `url(https://…)`.
+                    if (hash && c == '#') || (!hash && lang != Lang::Css && rest.starts_with("//")) || asm || php {
                         push(i, b.len(), Tok::Comment);
                         break;
                     }

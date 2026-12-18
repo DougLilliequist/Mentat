@@ -78,7 +78,9 @@ impl App {
         let mut busy = false;
 
         if r.dragged() {
-            self.cam.center -= r.drag_delta() * self.cam.span;
+            // Not off the map: past its end there is nothing to find the way back by.
+            let bounds = m.land.bounds;
+            self.cam.center = (self.cam.center - r.drag_delta() * self.cam.span).clamp(bounds.min, bounds.max);
             (self.fly, self.fitted) = (None, false);
         }
         let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta(), i.zoom_delta()));

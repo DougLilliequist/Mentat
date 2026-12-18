@@ -146,6 +146,40 @@ pub fn join(dir: &str, rel: &str) -> Option<String> {
 }
 
 /// Every directory from `dir` up to the root, which is "".
+const STYLE_EXT: &[&str] = &["scss", "sass", "css", "less"];
+
+/// The file a style sheet imports. Sass finds `a/b` as `a/_b.scss`, `a/b.sass`, `a/b/_index.scss` and the like, next to
+/// the file first, then from the folders above it, which stand in for the build's load paths.
+fn style_file(has: impl Fn(&str) -> bool, from: &str, spec: &str) -> Option<String> {
+    let spec = spec.split(['?', '#']).next().filter(|s| !s.is_empty())?;
+    let dir = parent(from);
+    let bases: Vec<String> = match spec.strip_prefix('/') {
+        Some(abs) => ancestors(dir).filter_map(|a| join(a, abs)).collect(),
+        None if spec.starts_with('.') => join(dir, spec).into_iter().collect(),
+        None => ancestors(dir).filter_map(|a| join(a, spec)).collect(),
+    };
+    let partial = |p: &str| match parent(p) {
+        "" => format!("_{}", file_name(p)),
+        d => format!("{d}/_{}", file_name(p)),
+    };
+    let named = file_name(spec).rsplit_once('.').is_some_and(|(_, e)| STYLE_EXT.contains(&e));
+    for b in bases {
+        let mut tries = vec![b.clone(), partial(&b)];
+        if !named {
+            for e in STYLE_EXT {
+                tries.extend([format!("{b}.{e}"), partial(&format!("{b}.{e}"))]);
+            }
+            for e in STYLE_EXT {
+                tries.extend([format!("{b}/_index.{e}"), format!("{b}/index.{e}")]);
+            }
+        }
+        if let Some(hit) = tries.into_iter().find(|t| has(t)) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 pub fn ancestors(dir: &str) -> impl Iterator<Item = &str> {
     let mut next = Some(dir);
     std::iter::from_fn(move || {
@@ -578,6 +612,11 @@ pub fn build(root: &Path, files: &Files, cfg: &Config, checks: &BTreeMap<String,
                         g.wire(&to, p, Wire::Import, &[]);
                     }
                 }
+                l if l.is_style() => {
+                    if let Some(to) = style_file(|t| files.contains_key(t), p, &i.spec) {
+                        g.wire(&to, p, Wire::Import, &[]);
+                    }
+                }
                 _ if i.spec.contains('*') => {
                     let Some(pat) = i.spec.strip_prefix('/').map(str::to_string).or_else(|| join(parent(p), &i.spec)) else { continue };
                     for to in files.keys().filter(|f| glob(&pat, f)) {
@@ -853,6 +892,33 @@ mod tests {
         }
         assert_eq!(g.nodes["app/src/main.rs"].problems[0].msg, "no file for `mod gone`");
         assert_eq!(g.nodes["py/main.py"].problems.len(), 1);
+    }
+
+    #[test]
+    fn style_sheets() {
+        let g = graph(
+            &[
+                ("src/main.js", "import './app.css';\nimport styles from './card.module.scss';\nimport './gone.css';\n"),
+                ("src/app.css", "/* @import \"commented.css\"; */\n@import url(\"reset.css\") screen;\n@import 'https://fonts.x/a.css';\nbody { background: url(//cdn.x/a.png); }\n"),
+                ("src/reset.css", "* { margin: 0 }\n"),
+                ("src/commented.css", "a {}\n"),
+                ("src/card.module.scss", "@use 'sass:math';\n@use 'styles/tokens' as t;\n@import 'mixins', 'nowhere';\n.card { color: t.$ink; }\n"),
+                ("src/_mixins.scss", "@mixin m {}\n"),
+                ("styles/tokens/_index.scss", "@forward 'colors';\n"),
+                ("styles/tokens/_colors.scss", "$ink: #000;\n"),
+                ("theme/site.less", "@import (reference) \"base\";\n// @import \"commented\";\n"),
+                ("theme/base.less", "@a: 1;\n"),
+            ],
+            &[],
+        );
+        assert!(has(&g, "src/app.css", "src/main.js", Wire::Import) && has(&g, "src/card.module.scss", "src/main.js", Wire::Import));
+        assert!(has(&g, "src/reset.css", "src/app.css", Wire::Import) && !has(&g, "src/commented.css", "src/app.css", Wire::Import));
+        assert!(has(&g, "src/_mixins.scss", "src/card.module.scss", Wire::Import), "a partial");
+        assert!(has(&g, "styles/tokens/_index.scss", "src/card.module.scss", Wire::Import), "from a folder above, through its index");
+        assert!(has(&g, "styles/tokens/_colors.scss", "styles/tokens/_index.scss", Wire::Import));
+        assert!(has(&g, "theme/base.less", "theme/site.less", Wire::Import));
+        let red: Vec<&str> = g.nodes.iter().flat_map(|n| n.1.problems.iter().map(|p| p.msg.as_str())).collect();
+        assert_eq!(red, ["can't find `./gone.css`"], "only code's own missing import; a style sheet's miss proves nothing");
     }
 
     #[test]

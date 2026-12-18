@@ -2,7 +2,7 @@
 
 Mentat draws a code base as a live node patch (eframe 0.36 for window, text and input; our own wgpu pipelines for the patch).
 
-- `lang.rs` one file → facts (tree-sitter; a line reader for shaders, assembly, Godot scenes and Verse). `resolve.rs` all facts → graph:
+- `lang.rs` one file → facts (tree-sitter; a line reader for shaders, assembly, Godot scenes, Verse and style sheets). `resolve.rs` all facts → graph:
   paths for JS, TS, Rust, Python, shaders. `compiled.rs` the rest: includes (C, C++, CUDA, assembly, PHP, Ruby, Godot's `res://`), Go
   packages, and types by name for the typed languages (`Lang::by_types`). `project.rs` scan, watch, check command.
 - `tree.rs` folders as levels. `layout.rs` places one level. `route.rs` straight cords: lanes and columns between devices. `scene.rs` births, deaths and motion. `gpu.rs` boxes and cords (WGSL). `app.rs` camera, input, drawing.
