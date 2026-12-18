@@ -57,7 +57,8 @@ jobs:
       # The window tests need a GPU, which the runners don't have. These don't.
       - name: Tests without a window
         if: runner.os != 'Windows' && matrix.target != 'x86_64-apple-darwin'
-        run: cargo test --release --locked --target ${{ matrix.target }} -- lang:: resolve:: layout:: route:: tree:: find:: mcp:: project:: herdr:: term:: app::hand::
+        run: |
+          cargo test --release --locked --target ${{ matrix.target }} -- lang:: resolve:: layout:: route:: tree:: find:: mcp:: project:: herdr:: term:: app::hand::
       - name: Package
         shell: bash
         run: |
