@@ -107,9 +107,31 @@ pub struct Facts {
     /// Calls `postMessage`.
     pub posts: bool,
     pub problems: Vec<Problem>,
+    /// Its functions, with the calls each makes.
+    pub funcs: Vec<crate::calls::Func>,
+    /// Where `lines` start in the file: 0, or a function's first line.
+    pub start: usize,
 }
 
-#[derive(Debug, Default)]
+impl Facts {
+    pub fn empty(lang: Lang) -> Self {
+        Facts {
+            lang,
+            lines: vec![],
+            exports: vec![],
+            open_exports: false,
+            imports: vec![],
+            emits: BTreeSet::new(),
+            listens: vec![],
+            posts: false,
+            problems: vec![],
+            funcs: vec![],
+            start: 0,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct Line {
     pub text: String,
     /// Byte ranges into `text`, in order and covering it.
@@ -132,6 +154,7 @@ pub fn analyze(lang: Lang, src: &str) -> Facts {
         bindings: BTreeMap::new(),
         stores: BTreeSet::new(),
         rust_paths: BTreeSet::new(),
+        funcs: vec![],
     };
     match lang {
         Lang::Shader => w.shader(),
@@ -148,8 +171,8 @@ pub fn analyze(lang: Lang, src: &str) -> Facts {
         _ => w.parse(&[]),
     }
     w.finish();
-    let Walk { exports, open_exports, imports, emits, listens, posts, problems, .. } = w;
-    Facts { lang, lines: highlight(lang, src), exports, open_exports, imports, emits, listens, posts, problems }
+    let Walk { exports, open_exports, imports, emits, listens, posts, problems, funcs, .. } = w;
+    Facts { lang, lines: highlight(lang, src), exports, open_exports, imports, emits, listens, posts, problems, funcs, start: 0 }
 }
 
 struct Walk<'a> {
@@ -167,6 +190,7 @@ struct Walk<'a> {
     /// Receivers of `.subscribe(..)`, matched with `bindings` at the end.
     stores: BTreeSet<String>,
     rust_paths: BTreeSet<String>,
+    funcs: Vec<crate::calls::Func>,
 }
 
 const EMIT: &[&str] = &["emit", "trigger", "publish", "fire", "dispatch"];
@@ -196,6 +220,7 @@ impl<'a> Walk<'a> {
             self.syntax(root);
         }
         self.visit(root, 0);
+        self.funcs = crate::calls::extract(root, self.src, self.lang);
     }
 
     /// The outermost error is often the whole file, so report the deepest place parsing went wrong.

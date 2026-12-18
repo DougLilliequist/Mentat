@@ -63,7 +63,7 @@ impl App {
     pub(super) fn focus_ui(&mut self, ui: &mut egui::Ui, view: Rect, p: &Palette) {
         let Some(i) = self.focused() else { return };
         let r = View { screen: view, cam: self.cam }.rect(self.scene.nodes[i].rect);
-        let head = Rect::from_min_size(r.min, vec2(r.width(), HEAD * self.cam.zoom()));
+        let head = Rect::from_min_size(r.min, vec2(r.width(), super::head(self.cam.zoom()) * self.cam.zoom()));
         if head.height() < 16.0 || !view.contains(head.right_center()) {
             return;
         }

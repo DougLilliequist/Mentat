@@ -3,7 +3,7 @@
 //! really is at rest. Without a folder it makes a project of its own.
 
 use crate::link::Shared;
-use eframe::egui::{self, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase, vec2};
+use eframe::egui::{self, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase, pos2, vec2};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -423,9 +423,13 @@ impl Hand {
 
         self.shared.apply(&json!({ "do": "mark", "path": self.any_file(own), "state": "working", "text": "on it" }));
         self.ctx.request_repaint();
-        ms(500);
+        // Follow takes the view there first.
+        let start = Instant::now();
+        ms(300);
+        while start.elapsed() < Duration::from_secs(6) && self.cost(|| ms(100)).0 > 0 {}
+        let t = start.elapsed().as_millis();
         let c = self.rest();
-        self.check(c.0 <= 1, "an agent is at work on a file: still at rest", quiet(c));
+        self.check(t < 3000 && c.0 <= 1, "an agent is at work on a file: the view goes there, then rests", format!("{t} ms, then {}", quiet(c)));
         self.shared.apply(&json!({ "do": "clear" }));
         self.ctx.request_repaint();
         ms(1500);
@@ -458,6 +462,33 @@ impl Hand {
         let c = self.rest();
         self.check(t < 1800 && c.0 <= 1, "and back to rest there", format!("{t} ms, then {}", quiet(c)));
         self.shared.apply(&json!({ "do": "clear" }));
+        self.key(Key::Escape, Modifiers::NONE);
+        ms(1500);
+
+        // Up and up is the map. It is still until the pointer is at the window's edge, and then only until
+        // there is no more map that way.
+        for _ in 0..8 {
+            self.key(Key::U, Modifiers::NONE);
+            ms(150);
+        }
+        self.at(self.nowhere());
+        ms(1500);
+        let c = self.rest();
+        self.check(c.0 <= 1, "on the map: at rest", quiet(c));
+        let view = self.seen().view;
+        let was = spent();
+        let c = self.cost(|| {
+            self.at(pos2(view.right() - 3.0, view.center().y));
+            ms(400);
+        });
+        let frame = each(spent().1 - was.1, c.0);
+        self.check(c.0 >= 10 && frame < 8.0, "the pointer at its edge moves it, under 8 ms a frame", format!("{} frames, {frame:.2} ms", c.0));
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(8) && self.cost(|| ms(100)).0 > 0 {}
+        let t = start.elapsed().as_millis();
+        let c = self.rest();
+        self.check(t < 6000 && c.0 <= 1, "at the end of the map it stops, the pointer still there", format!("{t} ms, then {}", quiet(c)));
+        self.at(self.nowhere());
         self.key(Key::Escape, Modifiers::NONE);
         ms(1500);
 

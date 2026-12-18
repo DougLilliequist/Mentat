@@ -64,8 +64,13 @@ impl Hand {
 impl App {
     /// Lays the level out again, and writes down where newcomers went on one that is arranged.
     pub(super) fn sync(&mut self, now: f64, intro: Intro) {
-        let plan = self.plan();
-        self.scene.sync(&self.graph, &self.tree, &plan, &self.level, self.hand.levels.get(&self.level), (now, intro));
+        // A file's level shows functions, and the plan is of files.
+        let plan = if self.calls.is_some() { BTreeMap::new() } else { self.plan() };
+        let (graph, tree) = match &self.calls {
+            Some(c) => (&*c.graph, &c.tree),
+            None => (&*self.graph, &self.tree),
+        };
+        self.scene.sync(graph, tree, &plan, &self.level, self.hand.levels.get(&self.level), (now, intro));
         if let Some(spots) = self.hand.levels.get_mut(&self.level) {
             let known = spots.len();
             for n in self.scene.nodes.iter().filter(|n| n.alive()) {
@@ -79,7 +84,7 @@ impl App {
 
     /// Whether a press there takes hold of the device: anywhere on it from afar, only its title over readable code.
     fn handle(&self, i: usize, at: Pos2) -> bool {
-        self.open.is_none() && (FONT * self.cam.zoom() < READABLE || at.y < self.scene.nodes[i].rect.top() + HEAD)
+        self.open.is_none() && (FONT * self.cam.zoom() < READABLE || at.y < self.scene.nodes[i].rect.top() + super::head(self.cam.zoom()))
     }
 
     /// Returns false when the drag is about the view instead.

@@ -182,10 +182,19 @@ impl App {
 
     /// ⌘B: to the declaration, or from a declaration to what uses it.
     pub(super) fn go_to_declaration(&mut self, view: Rect, now: f64) {
-        let (Some(h), Some(path), Some(_)) = (self.search.caret, self.reading_path(), self.caret_word()) else { return };
+        let (Some(h), Some(path), Some(_), Some(i)) = (self.search.caret, self.reading_path(), self.caret_word(), self.open) else { return };
+        // In a function, lines count from the top of its file.
+        let (path, h) = match self.function_of(i) {
+            Some((file, start)) => (file, Hit { line: h.line + start, ..h }),
+            None => (path, h),
+        };
         match find::declaration(&self.graph, &path, h) {
             Some(d) if d.path == path && d.hit == h => self.ask(Ask::Usages),
-            Some(d) => self.go_to(&d.path, Some(d.hit), view, now),
+            // To the function it is in, when that is on this level.
+            Some(d) => match self.function_at(&d.path, d.hit.line) {
+                Some((id, first)) => self.go_to(&id, Some(Hit { line: d.hit.line - first, ..d.hit }), view, now),
+                None => self.go_to(&d.path, Some(d.hit), view, now),
+            },
             None => {}
         }
     }
@@ -229,8 +238,9 @@ impl App {
         self.search.caret = None;
         let Some(n) = self.open.map(|i| &self.scene.nodes[i]) else { return false };
         let Some(f) = &n.facts else { return false };
-        let at = w - n.rect.min - vec2(20.0, HEAD + BODY_PAD) + n.scroll;
-        if at.x < 0.0 || w.y < n.rect.top() + HEAD + BODY_PAD {
+        let hd = super::head(self.cam.zoom());
+        let at = w - n.rect.min - vec2(20.0, hd + BODY_PAD) + n.scroll;
+        if at.x < 0.0 || w.y < n.rect.top() + hd + BODY_PAD {
             return false;
         }
         let line = (at.y / LINE) as usize;
@@ -467,7 +477,7 @@ impl App {
         // Inside the block, at the top right of its code.
         let z = self.cam.zoom();
         let wide = 330.0f32.min(r.width() - 24.0).max(200.0);
-        let top = (r.top() + HEAD * z + 8.0).clamp(view.top() + HEADER + 32.0, (view.bottom() - FOOTER - 60.0).max(view.top()));
+        let top = (r.top() + super::head(z) * z + 8.0).clamp(view.top() + HEADER + 32.0, (view.bottom() - FOOTER - 60.0).max(view.top()));
         let at = pos2((r.right().min(view.right()) - wide - 14.0).max(view.left() + 8.0), top);
 
         let made = (Arc::as_ptr(&f) as usize, b.query.clone());

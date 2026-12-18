@@ -1,15 +1,31 @@
 //! The other git worktrees of the linked project. Agents often work in one of their own, so the change a person waits for may
 //! be in a sibling folder, not in the one on screen. Only reads: `git worktree list` and file times.
 
+use notify::{RecursiveMode, Watcher};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How long a worktree counts as just changed.
 pub const FRESH: Duration = Duration::from_secs(10 * 60);
 /// How often the list is read again.
 const EVERY: Duration = Duration::from_secs(15);
+/// A change in a worktree that was this long without one starts a stretch of work there.
+pub const QUIET: Duration = Duration::from_secs(2 * 60);
+
+/// Source files that changed in one worktree, seen as they change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Work {
+    /// The worktree, as `root_of` would give it.
+    pub tree: PathBuf,
+    /// Relative, with `/`.
+    pub files: Vec<String>,
+    /// Nothing changed there for `QUIET` before: someone just started.
+    pub start: bool,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Worktree {
@@ -97,6 +113,8 @@ fn last_change(dir: &Path) -> Option<SystemTime> {
 /// `wake` is called only when what the lists show changes: the project menu, and the list beside the terminal.
 pub struct Watch {
     pub list: Arc<Mutex<Vec<Worktree>>>,
+    /// Work seen since the window last took it.
+    pub work: Arc<Mutex<Vec<Work>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -108,40 +126,112 @@ impl Drop for Watch {
 
 pub fn watch(root: &Path, wake: impl Fn() + Send + 'static) -> Watch {
     let list: Arc<Mutex<Vec<Worktree>>> = Arc::default();
+    let work: Arc<Mutex<Vec<Work>>> = Arc::default();
     let stop = Arc::new(AtomicBool::new(false));
-    let (root, out, done) = (root.to_path_buf(), list.clone(), stop.clone());
+    let (root, out, found, done) = (root.to_path_buf(), list.clone(), work.clone(), stop.clone());
     std::thread::spawn(move || {
+        // Each worktree is watched as well: the list is read now and then, but work is seen as it happens.
+        let (tx, changed) = channel::<PathBuf>();
+        let mut watchers: HashMap<PathBuf, (PathBuf, notify::RecommendedWatcher)> = HashMap::new();
+        let mut last: HashMap<PathBuf, Instant> = HashMap::new();
+        let mut next = Instant::now();
         while !done.load(Ordering::Relaxed) {
-            let mut now = self::list(&root);
-            // One worktree alone is the project itself: nothing to show.
-            if now.len() > 1 {
-                let at = SystemTime::now();
-                for w in &mut now {
-                    w.changed = last_change(&w.path);
-                    w.fresh = w.changed.is_some_and(|c| at.duration_since(c).unwrap_or_default() < FRESH);
+            if Instant::now() >= next {
+                next = Instant::now() + EVERY;
+                let mut now = self::list(&root);
+                // One worktree alone is the project itself: nothing to show.
+                if now.len() > 1 {
+                    let at = SystemTime::now();
+                    for w in &mut now {
+                        w.changed = last_change(&w.path);
+                        w.fresh = w.changed.is_some_and(|c| at.duration_since(c).unwrap_or_default() < FRESH);
+                    }
+                } else {
+                    now.clear();
                 }
-            } else {
-                now.clear();
+                watchers.retain(|p, _| now.iter().any(|w| w.path == *p));
+                for w in &now {
+                    if !watchers.contains_key(&w.path) {
+                        let tx = tx.clone();
+                        let watcher = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
+                            if let Ok(e) = e
+                                && !e.kind.is_access()
+                            {
+                                e.paths.into_iter().for_each(|p| drop(tx.send(p)));
+                            }
+                        });
+                        if let Ok(mut watcher) = watcher
+                            && watcher.watch(&w.path, RecursiveMode::Recursive).is_ok()
+                        {
+                            // Events may name the folder as the system sees it.
+                            let real = w.path.canonicalize().unwrap_or(w.path.clone());
+                            watchers.insert(w.path.clone(), (real, watcher));
+                        }
+                    }
+                }
+                let shown = |l: &[Worktree]| l.iter().map(|w| (w.path.clone(), w.branch.clone(), w.fresh)).collect::<Vec<_>>();
+                let news = {
+                    let mut l = out.lock().unwrap();
+                    let news = shown(&l) != shown(&now);
+                    *l = now;
+                    news
+                };
+                if news {
+                    wake();
+                }
             }
-            let shown = |l: &[Worktree]| l.iter().map(|w| (w.path.clone(), w.branch.clone(), w.fresh)).collect::<Vec<_>>();
-            let news = {
-                let mut l = out.lock().unwrap();
-                let news = shown(&l) != shown(&now);
-                *l = now;
-                news
+            let first = match changed.recv_timeout(Duration::from_millis(250)) {
+                Ok(p) => p,
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => continue,
             };
-            if news {
-                wake();
+            // One save is several events, and a branch switch thousands.
+            let mut paths = vec![first];
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(400)
+                && let Ok(p) = changed.recv_timeout(Duration::from_millis(40))
+            {
+                paths.push(p);
             }
-            for _ in 0..EVERY.as_millis() / 250 {
-                if done.load(Ordering::Relaxed) {
-                    return;
+            let mut by_tree: HashMap<PathBuf, BTreeSet<String>> = HashMap::new();
+            for p in &paths {
+                // The deepest: a worktree may live inside another's folder.
+                let tree = watchers
+                    .iter()
+                    .filter_map(|(path, (real, _))| p.strip_prefix(path).or_else(|_| p.strip_prefix(real)).ok().map(|rel| (real, rel)))
+                    .min_by_key(|(_, rel)| rel.components().count());
+                if let Some((real, rel)) = tree.filter(|(_, rel)| source(rel)) {
+                    by_tree.entry(real.clone()).or_default().insert(rel.to_string_lossy().replace('\\', "/"));
                 }
-                std::thread::sleep(Duration::from_millis(250));
             }
+            if by_tree.is_empty() {
+                continue;
+            }
+            {
+                let mut l = out.lock().unwrap();
+                for w in l.iter_mut().filter(|w| by_tree.keys().any(|t| w.path.canonicalize().is_ok_and(|p| p == *t))) {
+                    (w.changed, w.fresh) = (Some(SystemTime::now()), true);
+                }
+            }
+            let mut f = found.lock().unwrap();
+            for (tree, files) in by_tree {
+                let start = last.get(&tree).is_none_or(|t| t.elapsed() > QUIET);
+                last.insert(tree.clone(), Instant::now());
+                f.push(Work { tree, files: files.into_iter().collect(), start });
+            }
+            drop(f);
+            wake();
         }
     });
-    Watch { list, stop }
+    Watch { list, work, stop }
+}
+
+/// A file Mentat reads, outside what is built, installed or hidden.
+fn source(rel: &Path) -> bool {
+    crate::lang::Lang::of(rel).is_some()
+        && !rel.components().any(|c| {
+            let c = c.as_os_str().to_string_lossy();
+            c.starts_with('.') || crate::project::skipped(&c)
+        })
 }
 
 #[cfg(test)]

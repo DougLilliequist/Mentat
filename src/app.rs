@@ -3,11 +3,15 @@
 mod search;
 mod side;
 mod focus;
+mod events;
+mod funcs;
 mod hand;
+mod map;
 mod mini;
 mod wish;
 
 use crate::gpu::{self, Box2, Cord as CordStyle, Frame, Wire2};
+use events::EVENTS;
 use crate::lang::Tok;
 use crate::link::{self, Focus, MarkState, Server, Shared, home};
 use crate::lang::Lang;
@@ -40,6 +44,15 @@ const DONE: f64 = 10.0;
 const REVEAL: f64 = 0.62;
 const GLYPHS: usize = 2048;
 const FLOW: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// A device's head on screen grows with the zoom up to this many points, so that a file opened to read, or focused, keeps
+/// its room for code.
+const TALLEST_HEAD: f32 = 40.0;
+
+/// The height of a device's head in world units, at `zoom`.
+fn head(zoom: f32) -> f32 {
+    HEAD.min(TALLEST_HEAD / zoom)
+}
 
 /// The patch's part of the window, between header and footer.
 fn canvas(view: Rect) -> Rect {
@@ -265,7 +278,7 @@ impl View {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Hash)]
+#[derive(Clone, Copy, PartialEq, Hash, Debug)]
 enum Filter {
     All,
     Emitters,
@@ -324,6 +337,14 @@ pub struct App {
     /// Files the agent pointed at.
     pointed: BTreeSet<usize>,
     follow: bool,
+    /// What agents were at work on at the last look; the view follows what is new in it.
+    working: BTreeSet<String>,
+    /// Files to follow once the project on screen is read: work seen in it before it was.
+    due: Vec<String>,
+    /// The level the events level was opened from, to go back to.
+    events_from: String,
+    /// Work that started in another worktree, to go to once nothing is in your hands.
+    waiting: Option<crate::worktree::Work>,
     wheel: Option<(Wheel, f64)>,
     log: Vec<(f64, &'static str, String)>,
     projects: Vec<PathBuf>,
@@ -348,6 +369,10 @@ pub struct App {
     mini: f32,
     /// The open file fills the window, and this is how it was before.
     focus: Option<focus::Before>,
+    /// On a file's level: its functions and the calls between them.
+    calls: Option<funcs::Calls>,
+    /// The whole project at once, above the top level. `level` stays the level it was opened from.
+    map: Option<map::Map>,
 }
 
 /// What the person chose, kept between runs: `cords`, and `hidden` languages per project.
@@ -451,7 +476,11 @@ impl App {
             selected: None,
             open: None,
             pointed: BTreeSet::new(),
-            follow: false,
+            follow: settings()["follow"] != false,
+            working: BTreeSet::new(),
+            due: vec![],
+            events_from: String::new(),
+            waiting: None,
             wheel: None,
             log: vec![],
             projects,
@@ -471,6 +500,8 @@ impl App {
             going: None,
             mini: 0.0,
             focus: None,
+            calls: None,
+            map: None,
         };
         if terminal.is_some() {
             (app.side.on, app.side.focused) = (true, true);
@@ -516,7 +547,7 @@ impl App {
     /// `at` is the view and the time, when there is a patch to move on already.
     fn open_project(&mut self, root: PathBuf, level: String, at: Option<(Rect, f64)>, ctx: &egui::Context) {
         // One watch serves every worktree of a repository.
-        let known = self.worktrees.as_ref().is_some_and(|w| w.list.lock().unwrap().iter().any(|t| t.path == root));
+        let known = self.worktrees.as_ref().is_some_and(|w| w.list.lock().unwrap().iter().any(|t| t.path == root || t.path.canonicalize().is_ok_and(|p| p == root)));
         if !known {
             let wake = ctx.clone();
             self.worktrees = Some(crate::worktree::watch(&root, move || wake.request_repaint()));
@@ -611,11 +642,23 @@ impl App {
                 }
                 self.log.push((now, verb, path));
             }
-            if self.follow && self.open.is_none() && !edited.is_empty() {
-                self.goto(&self.tree.common(&edited), view, now);
-                let ids: Vec<usize> = edited.iter().filter_map(|p| self.scene.device_of(p)).collect();
-                self.fly = Some(self.frame_nodes(&ids, view));
-                self.fitted = false;
+            if !edited.is_empty() {
+                self.follow_to(&edited, view, now);
+            }
+        }
+        // What an agent starts work on, it said so or it is in its plan: the view goes there before the file changes.
+        if self.baking.is_none() {
+            let working: BTreeSet<String> = self.shared.lock().marks.iter().filter(|m| m.1.state == MarkState::Working).map(|m| m.0.clone()).collect();
+            let new: Vec<String> = working.difference(&self.working).filter(|p| self.graph.nodes.contains_key(*p) || self.tree.is_dir(p.trim_end_matches('/'))).cloned().collect();
+            self.working = working;
+            if !new.is_empty() {
+                self.follow_to(&new, view, now);
+            }
+        }
+        if self.baking.is_none() && !self.due.is_empty() {
+            let due: Vec<String> = std::mem::take(&mut self.due).into_iter().filter(|p| self.graph.nodes.contains_key(p)).collect();
+            if !due.is_empty() {
+                self.follow_to(&due, view, now);
             }
         }
         // Wait for the bake, so a focus sent to a window that just opened still lands.
@@ -628,6 +671,29 @@ impl App {
         }
         self.land(now);
         self.log.retain(|l| now - l.0 < 8.0);
+    }
+
+    /// With Follow on, to the level of `paths` and the devices they are in, unless a file is open or something is
+    /// being dragged: what is in your hands stays there.
+    fn follow_to(&mut self, paths: &[String], view: Rect, now: f64) {
+        if !self.follow || self.open.is_some() || self.drag.is_some() {
+            return;
+        }
+        // On the level of the file itself, its functions are what you look at.
+        if self.calls.is_some() && paths.iter().all(|p| *p == self.level) {
+            return;
+        }
+        self.goto(&self.tree.common(paths), view, now);
+        let ids: Vec<usize> = paths.iter().filter_map(|p| self.scene.device_of(p)).collect();
+        if !ids.is_empty() {
+            self.fly = Some(self.frame_nodes(&ids, view));
+            self.fitted = false;
+        }
+    }
+
+    fn flip_follow(&mut self) {
+        self.follow = !self.follow;
+        save_setting(|s| s["follow"] = json!(self.follow));
     }
 
     /// A file that exists and is in the plan with a note is being updated: it says so, as a ghost does, until it is written.
@@ -665,13 +731,23 @@ impl App {
         let plan = self.plan();
         self.graph = if self.hidden.is_empty() { self.whole.clone() } else { Arc::new(self.whole.without(&self.hidden)) };
         self.tree = Tree::new(self.graph.nodes.keys().chain(plan.keys().filter(|p| !self.graph.nodes.contains_key(*p))));
-        let level = self.tree.settle(&self.level);
+        // A file's level stays for as long as the file has functions.
+        let level = if self.calls.is_some() && self.has_level(&self.level) { self.level.clone() } else { self.tree.settle(&self.level) };
         let moved = level != self.level && !first;
+        if self.level == EVENTS && level != EVENTS {
+            self.filter = Filter::All;
+        }
         if moved {
             // The folder on screen is gone.
             self.leave_scene();
         }
         self.level = level;
+        self.read_calls();
+        if self.map.is_some() {
+            // The level comes back when the map is left.
+            self.relay_map();
+            return;
+        }
         let intro = if first { Intro::Pour } else if moved { Intro::Still } else { Intro::Live };
         self.sync(now, intro);
         for id in [&mut self.selected, &mut self.open] {
@@ -794,26 +870,46 @@ impl App {
     /// Goes to another folder's level. The camera move is the transition: a level grows out of its
     /// own device, and shrinks back into it.
     fn goto(&mut self, dir: &str, view: Rect, now: f64) {
-        let to = self.tree.settle(dir);
-        if to == self.level {
+        let to = if self.has_level(dir) { dir.to_string() } else { self.tree.settle(dir) };
+        let from_map = self.map.is_some();
+        if to == self.level && !from_map {
             return;
         }
         let screen = View { screen: view, cam: self.cam };
         let as_file = |dir: &str| format!("{dir}/");
-        let door = self.tree.device(&self.level, &as_file(&to)).and_then(|d| self.scene.index.get(&d)).or_else(|| self.scene.index.get(&as_file(&to)));
-        let door = door.map(|&i| screen.rect(self.scene.nodes[i].rect));
-        match self.fitted || self.open.is_some() {
-            true => self.cams.remove(&self.level),
-            false => self.cams.insert(self.level.clone(), self.fly.unwrap_or(self.cam)),
+        let door = match from_map {
+            // Down from the map: the level grows out of its region.
+            true => self.map_door(&to, view),
+            false => {
+                let door = self.tree.device(&self.level, &as_file(&to)).and_then(|d| self.scene.index.get(&d)).or_else(|| self.scene.index.get(&as_file(&to)));
+                // A file is its own door.
+                let door = door.or_else(|| self.scene.index.get(&to));
+                door.map(|&i| screen.rect(self.scene.nodes[i].rect))
+            }
         };
+        if !from_map {
+            match self.fitted || self.open.is_some() {
+                true => self.cams.remove(&self.level),
+                false => self.cams.insert(self.level.clone(), self.fly.unwrap_or(self.cam)),
+            };
+        }
+        self.map = None;
         let from = std::mem::replace(&mut self.level, to);
+        // Emitters is the events level, and the other way round.
+        if self.level == EVENTS && from != EVENTS {
+            (self.events_from, self.filter) = (from.clone(), Filter::Emitters);
+        } else if from == EVENTS && self.level != EVENTS {
+            self.filter = Filter::All;
+        }
+        let out_of_file = self.calls.is_some();
         self.leave_scene();
+        self.read_calls();
         self.sync(now, Intro::Still);
 
         let kept = self.cams.get(&self.level).copied();
         self.fly = Some(kept.unwrap_or_else(|| self.fit(view)));
         self.fitted = kept.is_none();
-        let back = within(&self.level, &from).then(|| self.tree.device(&self.level, &as_file(&from))).flatten();
+        let back = (within(&self.level, &from) && !from_map).then(|| self.tree.device(&self.level, &if out_of_file { from.clone() } else { as_file(&from) })).flatten();
         self.cam = match back.and_then(|d| self.scene.index.get(&d)) {
             Some(&i) => self.show(self.scene.nodes[i].target, view, 100.0, false),
             None => {
@@ -826,8 +922,10 @@ impl App {
     }
 
     fn up(&mut self, view: Rect, now: f64) {
-        if let Some(up) = self.tree.up(&self.level) {
-            self.goto(&up, view, now);
+        match self.level_up() {
+            Some(up) => self.goto(&up, view, now),
+            // Above the top level is the map.
+            None => self.open_map(view),
         }
     }
 
@@ -842,10 +940,11 @@ impl App {
         }
     }
 
-    /// What a double click does: folders are entered, files are opened.
+    /// What a double click does: folders and files with functions are entered, the rest is opened.
     fn enter(&mut self, i: usize, view: Rect, now: f64) {
-        if self.scene.nodes[i].folder.is_some() {
-            let dir = self.scene.nodes[i].path().to_string();
+        let n = &self.scene.nodes[i];
+        if n.folder.is_some() || (self.calls.is_none() && n.place == Place::Inside && self.has_level(&n.id)) {
+            let dir = n.path().to_string();
             self.goto(&dir, view, now);
         } else {
             self.open_node(i, view);
@@ -854,9 +953,9 @@ impl App {
 
     // --- camera -----------------------------------------------------------
 
-    /// The breadcrumb takes a line of its own below the top level.
+    /// The breadcrumb takes a line of its own: it starts at the map.
     fn header(&self) -> f32 {
-        HEADER + if self.tree.up(&self.level).is_some() { 24.0 } else { 0.0 }
+        HEADER + if self.root.is_some() { 24.0 } else { 0.0 }
     }
 
     /// Points the patch has to show things in, between the margins.
@@ -875,6 +974,9 @@ impl App {
     }
 
     fn fit(&self, view: Rect) -> Cam {
+        if let Some(m) = &self.map {
+            return self.show(m.land.bounds.expand(24.0), view, 3.0, false);
+        }
         let mut all = self.scene.bounds().unwrap_or(Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0)));
         // Curved cords that run back up bend over the top row, and the agent's notes hang below the last.
         all = Rect::from_min_max(all.min - vec2(0.0, 24.0), all.max + vec2(0.0, 24.0));
@@ -1032,7 +1134,7 @@ impl App {
             let latched = self.wheel.filter(|w| now - w.1 < 0.18).map(|w| w.0);
             let mode = latched.unwrap_or(match hover {
                 Some(i) if self.focused() == Some(i) => Wheel::Code(i),
-                Some(i) if self.scene.nodes[i].facts.is_some() && FONT * self.cam.zoom() >= READABLE && v.world(p).y > self.scene.nodes[i].rect.top() + HEAD => Wheel::Code(i),
+                Some(i) if self.scene.nodes[i].facts.is_some() && FONT * self.cam.zoom() >= READABLE && v.world(p).y > self.scene.nodes[i].rect.top() + head(self.cam.zoom()) => Wheel::Code(i),
                 _ => Wheel::Zoom,
             });
             self.wheel = Some((mode, now));
@@ -1060,7 +1162,7 @@ impl App {
                 self.wheel = Some((Wheel::Spent, now));
                 return None;
             }
-            if factor < 1.0 && self.cam.span >= self.fit(view).span * 1.55 && self.tree.up(&self.level).is_some() {
+            if factor < 1.0 && self.cam.span >= self.fit(view).span * 1.55 {
                 self.up(view, now);
                 self.wheel = Some((Wheel::Spent, now));
                 return None;
@@ -1090,7 +1192,7 @@ impl App {
             } else if self.open.is_some() {
                 self.close(view);
             } else if self.selected.take().is_some() {
-            } else if !self.pointed.is_empty() || self.filter != Filter::All {
+            } else if !self.pointed.is_empty() || (self.filter != Filter::All && self.level != EVENTS) {
                 self.pointed.clear();
                 self.filter = Filter::All;
             } else {
@@ -1133,7 +1235,7 @@ impl App {
             self.flip_flow();
         }
         if key(Key::L) {
-            self.follow = !self.follow;
+            self.flip_follow();
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::O)) {
             self.pick_folder(&ctx);
@@ -1370,6 +1472,8 @@ impl App {
         let pitch = LINE * z;
         // Too small for detail, a device has to read as a light tile.
         let far = ((0.42 - z) / 0.3).clamp(0.0, 1.0);
+        // What is in a head shrinks with it, once it stops growing.
+        let (hd, k) = (head(z), head(z) / HEAD);
         for (i, n) in self.scene.nodes.iter().enumerate() {
             if now < n.born || n.gone(now) || self.covered(i) {
                 continue;
@@ -1404,7 +1508,7 @@ impl App {
                 let edge = if self.pointed.contains(&i) || picked { p.fg } else { mix(p.edge, p.mute, 0.5) };
                 let mut b = Box2::new(r, show, fade(p.bg)).stroke(if picked || self.pointed.contains(&i) { 1.6 } else { 1.0 }, fade(edge));
                 b.head = fade(if picked { p.fg } else { p.bg }).to_array();
-                b.split = HEAD * s;
+                b.split = hd * s;
                 frame.front.push(b);
                 if flash > 0.0 {
                     frame.front.push(Box2::new(r, flash * show, Color32::TRANSPARENT).stroke(2.0, p.fg));
@@ -1416,7 +1520,7 @@ impl App {
                 let edge = mix(edge, body, far);
                 let mut b = Box2::new(r, show, fade(body)).stroke(1.0, fade(edge));
                 b.head = fade(if picked { if bad { mix(p.bad_head, p.bad, 0.8) } else { p.fg } } else { head }).to_array();
-                b.split = HEAD * s;
+                b.split = hd * s;
                 match mark {
                     Some(MarkState::Working) => {
                         b = b.stroke(2.0, fade(p.fg));
@@ -1453,11 +1557,11 @@ impl App {
                     frame.front.push(Box2::new(Rect::from_center_size(top - vec2(0.0, 16.0 * s), Vec2::splat(4.6 * s)), show, fade(p.bad)));
                 }
             }
-            if n.ghost.is_none() && !(visitor && n.folder.is_none()) && HEAD * z > 5.0 {
+            if n.ghost.is_none() && !(visitor && n.folder.is_none()) && hd * z > 5.0 {
                 // The activator light every Live device has. An emitter's has a ring.
-                let at = r.min + vec2(11.0, HEAD * 0.5) * s;
+                let at = r.min + vec2(11.0 * k, hd * 0.5) * s;
                 let on = if picked { p.bg } else if bad { p.bad } else { p.fg };
-                let led = |d: f32| Rect::from_center_size(at, Vec2::splat(d * s));
+                let led = |d: f32| Rect::from_center_size(at, Vec2::splat(d * k * s));
                 if n.is_emitter() {
                     frame.front.push(Box2::new(led(9.5), show, Color32::TRANSPARENT).stroke(0.9 * z.clamp(0.6, 2.0), fade(on)));
                 }
@@ -1465,8 +1569,8 @@ impl App {
             }
 
             if let Some(f) = &n.folder {
-                let rows = ((n.rect.height() - HEAD - BODY_PAD * 2.0) / TILE.y).round() as usize;
-                let at = r.min + vec2(9.0, HEAD + BODY_PAD + 1.0) * s;
+                let rows = ((n.rect.height() - hd - BODY_PAD * 2.0) / TILE.y).round() as usize;
+                let at = r.min + vec2(9.0, hd + BODY_PAD + 1.0) * s;
                 let ground = body_of(p, bad);
                 for (k, t) in f.tiles.iter().take(rows * TILES).enumerate() {
                     let min = at + vec2((k % TILES) as f32 * TILE.x, (k / TILES) as f32 * TILE.y) * s;
@@ -1494,7 +1598,7 @@ impl App {
                 let soft = fade(mix(body_of(p, bad), p.fg, 0.14 * ((pitch * s - 1.0) / 1.5).clamp(0.0, 1.0)));
                 let (x0, adv) = (r.left() + 18.0 * s, FONT * 0.6 * s);
                 let right = r.right() - 6.0 * s;
-                let mut y = r.top() + (HEAD + BODY_PAD) * s;
+                let mut y = r.top() + (hd + BODY_PAD) * s;
                 let skip = (n.scroll.y / LINE) as usize;
                 for l in f.lines.iter().skip(skip) {
                     if y + LINE * s > r.bottom() - 2.0 * s {
@@ -1535,42 +1639,52 @@ impl App {
                 continue;
             }
             let (r, z) = (v.rect(n.drawn(now)), z * s);
+            // The head and what is in it, which stop growing at `TALLEST_HEAD`.
+            let hz = z * head(v.cam.zoom()) / HEAD;
             let picked = self.selected == Some(i);
             let dim = 0.28 + 0.72 * n.lit;
             let bad = !n.problems.is_empty();
             // A name stays readable for as long as it roughly fits its device.
-            let size = 10.5 * z;
+            let size = 10.5 * hz;
             if r.width() >= 50.0 {
                 let title = size.max(9.0);
-                let head = Rect::from_min_size(r.min, vec2(r.width(), HEAD * z));
+                let head = Rect::from_min_size(r.min, vec2(r.width(), HEAD * hz));
                 let ink = if n.ghost.is_some() { p.mute } else if picked { p.bg } else if n.place != Place::Inside && n.folder.is_none() { mix(p.mute, p.fg, 0.5) } else { p.fg };
                 let faint = if picked { mix(p.fg, p.bg, 0.6) } else { p.mute };
-                let mut right = r.right() - 8.0 * z;
+                let mut right = r.right() - 8.0 * hz;
                 let visitor = n.place != Place::Inside && n.folder.is_none();
                 if visitor && size > 5.0 {
                     // Where it lives, under its name.
-                    let dir = format!("{}/", parent(&n.id));
-                    let at = pos2(r.left() + 9.0 * z, head.bottom() + 3.0 * z);
-                    let body = Rect::from_min_max(at, r.max - vec2(8.0, 0.0) * z).intersect(paint.clip_rect());
-                    Ink::line(paint, dir, 7.0 * z, mono, mix(p.bg, p.mute, dim)).draw(&paint.with_clip_rect(body), at, crisp);
+                    // On a file's level, where a function lives is a file, not a folder.
+                    let dir = format!("{}{}", parent(&n.id), if self.calls.is_some() { "" } else { "/" });
+                    let at = pos2(r.left() + 9.0 * hz, head.bottom() + 3.0 * hz);
+                    let body = Rect::from_min_max(at, r.max - vec2(8.0, 0.0) * hz).intersect(paint.clip_rect());
+                    Ink::line(paint, dir, 7.0 * hz, mono, mix(p.bg, p.mute, dim)).draw(&paint.with_clip_rect(body), at, crisp);
                 }
                 let tag = match (&n.facts, &n.folder) {
                     // Close is there instead.
                     _ if visitor || self.focused() == Some(i) => None,
+                    // Out of their folders, files say where they are from: the last two of them.
+                    _ if self.level == EVENTS => {
+                        let file = self.real(&n.id);
+                        let dir = parent(&file);
+                        let short = dir.rsplitn(3, '/').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/");
+                        Some(if short.len() < dir.len() { format!("…/{short}/") } else if dir.is_empty() { String::new() } else { format!("{dir}/") })
+                    }
                     (Some(f), _) => Some(format!("{} {}", f.lang.label(), f.lines.len())),
-                    (_, Some(f)) => Some(format!("{} file{}", f.files, if f.files == 1 { "" } else { "s" })),
+                    (_, Some(f)) => Some(format!("{} {}{}", f.files, if self.calls.is_some() { "function" } else { "file" }, if f.files == 1 { "" } else { "s" })),
                     _ => None,
                 };
                 if let Some(t) = tag
                     && size > 6.0
                 {
-                    let g = Ink::line(paint, t, 7.0 * z, mono, mix(p.bg, faint, dim));
+                    let g = Ink::line(paint, t, 7.0 * hz, mono, mix(p.bg, faint, dim));
                     right -= g.size_now().x;
                     let at = pos2(right, head.center().y - g.size_now().y * 0.5);
                     g.draw(paint, at, crisp);
-                    right -= 6.0 * z;
+                    right -= 6.0 * hz;
                 }
-                let x = r.left() + if n.ghost.is_some() || visitor { 9.0 } else { 20.0 } * z;
+                let x = r.left() + if n.ghost.is_some() || visitor { 9.0 } else { 20.0 } * hz;
                 let mid = head.center().y.max(r.top() + title * 0.6);
                 let clip = paint.with_clip_rect(Rect::from_min_max(pos2(x, r.top()), pos2(right, head.bottom().max(mid + title * 0.6))).intersect(paint.clip_rect()));
                 let g = Ink::line(&clip, self.name(n), title, medium, mix(p.bg, ink, dim));
@@ -1580,8 +1694,8 @@ impl App {
                     && n.folder.is_none()
                     && size > 5.5
                 {
-                    let body = Rect::from_min_max(pos2(x, head.bottom()), r.max - vec2(8.0, 4.0) * z);
-                    let g = Ink::wrapped(paint, note.clone(), 8.5 * z, sans, mix(p.bg, p.mute, dim), body.width());
+                    let body = Rect::from_min_max(pos2(x, head.bottom()), r.max - vec2(8.0, 4.0) * hz);
+                    let g = Ink::wrapped(paint, note.clone(), 8.5 * hz, sans, mix(p.bg, p.mute, dim), body.width());
                     g.draw(&paint.with_clip_rect(body.intersect(paint.clip_rect())), body.min, crisp);
                 }
             }
@@ -1622,7 +1736,15 @@ impl App {
             // A skipped folder is part of the name, and one from elsewhere needs its whole path.
             Some(_) if n.place == Place::Inside && !self.level.is_empty() => &n.path()[self.level.len() + 1..],
             Some(_) => n.path(),
-            None => file_name(&n.id),
+            None if n.id.starts_with(EVENTS) => events::name_of(&n.id).unwrap_or(&n.id),
+            // A file that is one class: its name says nothing on each of its functions.
+            None => match self.calls.as_ref().and_then(|c| c.owner.as_deref()) {
+                Some(o) if n.place == Place::Inside => {
+                    let name = file_name(&n.id);
+                    name.strip_prefix(o).and_then(|r| r.strip_prefix("::").or_else(|| r.strip_prefix('.'))).unwrap_or(name)
+                }
+                _ => file_name(&n.id),
+            },
         }
     }
 
@@ -1630,7 +1752,7 @@ impl App {
         let crisp = self.motion.crisp();
         let (size, scale) = Ink::size(FONT * z);
         let Some(f) = &n.facts else { return };
-        let body = Rect::from_min_max(r.min + vec2(0.0, (HEAD + BODY_PAD) * z), r.max - vec2(5.0, BODY_PAD * 0.5) * z);
+        let body = Rect::from_min_max(r.min + vec2(0.0, (head(self.cam.zoom()) + BODY_PAD) * z), r.max - vec2(5.0, BODY_PAD * 0.5) * z);
         let clip = paint.with_clip_rect(body.intersect(paint.clip_rect()));
         let pitch = LINE * z;
         let first = (n.scroll.y / LINE) as usize;
@@ -1654,7 +1776,7 @@ impl App {
                     clip.rect_filled(Rect::from_min_max(pos2(r.left() + 1.0, y), pos2(r.right() - 1.0, y + pitch)), CornerRadius::ZERO, mix(ground, p.fg, 0.07));
                 }
                 let number = if here { p.fg } else if wrong.is_some() { p.bad } else { shade(p.mute, 0.55) };
-                let g = Ink::line(&clip, k + 1, FONT * z * 0.8, mono, number);
+                let g = Ink::line(&clip, f.start + k + 1, FONT * z * 0.8, mono, number);
                 // Smaller than the code, on the same baseline.
                 let at = pos2(gutter - g.size_now().x, y + g.size_now().y * 0.2);
                 g.draw(&clip, at, crisp);
@@ -1766,23 +1888,7 @@ impl App {
             let res = link(ui, pos2(x, mid), Align2::LEFT_CENTER, label, self.filter == f);
             let count = paint.text(pos2(res.rect.right() - 3.0, mid - 9.0), Align2::LEFT_TOP, n, mono(10.0), if f == Filter::Broken && n > 0 { p.bad } else { p.mute });
             if res.clicked() {
-                self.filter = f;
-                (self.selected, self.open) = (None, None);
-                self.pointed.clear();
-                if f != Filter::All && n > 0 && self.lit(None).is_none_or(|l| l.is_empty()) {
-                    // None of them are on this level, and the top one leads to all of them.
-                    self.goto("", view, now);
-                }
-                let ids: Vec<usize> = match (f, self.lit(None)) {
-                    (Filter::All, _) | (_, None) => vec![],
-                    (_, Some(s)) => s.into_iter().filter(|&i| self.scene.nodes[i].alive()).collect(),
-                };
-                if ids.is_empty() {
-                    self.fit_all(view);
-                } else {
-                    self.fly = Some(self.frame_nodes(&ids, view));
-                    self.fitted = false;
-                }
+                self.choose_filter(f, view, now);
             }
             x = count.right() + 22.0;
         }
@@ -1825,7 +1931,7 @@ impl App {
         }
         if roomy {
             if link(ui, pos2(right - 90.0, mid), Align2::RIGHT_CENTER, "Follow", self.follow).clicked() {
-                self.follow = !self.follow;
+                self.flip_follow();
             }
             if link(ui, pos2(right - 148.0, mid), Align2::RIGHT_CENTER, if self.straight { "Splines" } else { "Straight" }, false).clicked() {
                 self.flip_cords();
@@ -1851,20 +1957,30 @@ impl App {
         }
 
         // The way back up.
-        let trail = self.tree.trail(&self.level);
-        if trail.len() > 1 {
+        // The map first, as `None`; on the map, only that.
+        let mut trail: Vec<Option<String>> = vec![None];
+        if self.map.is_none() {
+            trail.extend(self.trail().into_iter().map(Some));
+        }
+        if self.root.is_some() {
             let (mut x, y) = (view.left() + MARGIN, top.bottom() + 14.0);
             let mut go = None;
             for (k, level) in trail.iter().enumerate() {
                 let here = k + 1 == trail.len();
-                let text = match k {
-                    0 => self.root.as_ref().and_then(|r| r.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                    _ => level[if trail[k - 1].is_empty() { 0 } else { trail[k - 1].len() + 1 }..].to_string(),
+                let text = match (k, level) {
+                    (_, None) => "Map".to_string(),
+                    (_, Some(level)) if level == EVENTS => "Emitters".to_string(),
+                    (1, _) => self.root.as_ref().and_then(|r| r.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    (_, Some(level)) => {
+                        let above = trail[k - 1].as_deref().unwrap_or_default();
+                        level[if above.is_empty() { 0 } else { above.len() + 1 }..].to_string()
+                    }
                 };
-                let g = paint.layout_no_wrap(text, mono(11.0), Color32::PLACEHOLDER);
+                let g = paint.layout_no_wrap(text.clone(), mono(11.0), Color32::PLACEHOLDER);
                 let r = Rect::from_min_size(pos2(x, y - g.size().y * 0.5), g.size());
                 paint.rect_filled(r.expand2(vec2(5.0, 3.0)), CornerRadius::ZERO, p.bg);
                 let res = ui.interact(r.expand2(vec2(4.0, 6.0)), ui.id().with(("crumb", k)), Sense::click());
+                res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, &text));
                 paint.galley_with_override_text_color(r.min, g, if here || res.hovered() { p.fg } else { p.mute });
                 if !here && res.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     go = Some(level.clone());
@@ -1874,8 +1990,10 @@ impl App {
                     x = paint.text(pos2(x + 8.0, y), Align2::LEFT_CENTER, "/", mono(11.0), p.mute).right() + 8.0;
                 }
             }
-            if let Some(level) = go {
-                self.goto(&level, view, now);
+            match go {
+                Some(Some(level)) => self.goto(&level, view, now),
+                Some(None) => self.open_map(view),
+                None => {}
             }
         }
 
@@ -1884,6 +2002,7 @@ impl App {
         // A click above may have changed the level, and then the index is stale.
         let hover = hover.filter(|&i| i < self.scene.nodes.len());
         let left = match hover.map(|i| &self.scene.nodes[i]) {
+            _ if self.map.is_some() => self.map_hint().unwrap_or_default(),
             _ if self.focus.is_some() => "Esc close   ⌘F find   ⌘L line   ⌘F12 structure   ⌘B declaration   Alt F7 usages   F2 next error".into(),
             _ if self.open.is_some() => "⌘⇧F12 focus   ⌘F find   ⌘L line   ⌘F12 structure   ⌘B declaration   Alt F7 usages   F2 next error   Shift Shift files   ⌘ Shift F all files".into(),
             Some(n) if n.folder.is_some() => match n.problems.first() {
@@ -1892,8 +2011,16 @@ impl App {
             },
             Some(n) if n.ghost.is_some() => format!("{}   planned", n.id),
             Some(n) => match n.problems.first() {
-                Some(q) => format!("{}:{}   {}", n.id, q.line, q.msg),
-                None => format!("{}   {} lines", n.id, n.facts.as_ref().map_or(0, |f| f.lines.len())),
+                Some(q) => format!("{}:{}   {}", self.real(&n.id), n.facts.as_ref().map_or(0, |f| f.start) + q.line, q.msg),
+                None => {
+                    let lines = n.facts.as_ref().map_or(0, |f| f.lines.len());
+                    // The way down to its functions, which nothing else on screen tells of.
+                    let funcs = self.graph.nodes.get(&n.id).filter(|_| self.calls.is_none() && n.place == Place::Inside).map_or(0, |g| g.facts.funcs.len());
+                    match funcs {
+                        0 => format!("{}   {lines} lines", self.real(&n.id)),
+                        k => format!("{}   {lines} lines   double-click for its {k} function{}", n.id, if k == 1 { "" } else { "s" }),
+                    }
+                }
             },
             None if self.pointed.len() > 1 => format!("{} selected", self.pointed.len()),
             None => self.root.as_ref().map(|r| r.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -1905,7 +2032,11 @@ impl App {
         // Whose work this is.
         let agent = self.side.agent().map(|a| format!("{a}   ")).unwrap_or_default();
         if self.root.is_some() && self.baking.is_none() {
-            paint.text(pos2(right, y), Align2::RIGHT_CENTER, format!("{agent}{here} on this level   {files} files   {live}"), mono(11.0), p.mute);
+            let here = match &self.map {
+                Some(m) => format!("{} folders", m.land.regions.len() - 1),
+                None => format!("{here} on this level"),
+            };
+            paint.text(pos2(right, y), Align2::RIGHT_CENTER, format!("{agent}{here}   {files} files   {live}"), mono(11.0), p.mute);
         }
         for (k, (t, verb, path)) in self.log.iter().rev().take(5).enumerate() {
             let a = (1.0 - (now - t - 6.0) / 2.0).clamp(0.0, 1.0) as f32;
@@ -1922,7 +2053,8 @@ impl App {
     fn panel(&mut self, ui: &mut egui::Ui, view: Rect, p: &Palette, now: f64) {
         let Some(i) = self.selected.filter(|_| self.focus.is_none()) else { return };
         let n = &self.scene.nodes[i];
-        let (mut go, mut add, mut focus): (Option<String>, bool, bool) = (None, false, false);
+        let (mut go, mut add, mut focus, mut code): (Option<String>, bool, bool, bool) = (None, false, false, false);
+        let inside = self.calls.is_none() && n.place == Place::Inside && self.has_level(&n.id);
         let listener = self.listener();
         let area = Rect::from_min_max(pos2(view.right() - PANEL - MARGIN, view.top() + HEADER + 8.0), pos2(view.right() - MARGIN, view.bottom() - FOOTER - 8.0));
         let link = |ui: &mut egui::Ui, text: &str, to: &str, color: Color32, go: &mut Option<String>| {
@@ -1943,7 +2075,8 @@ impl App {
         let mine = |f: &str| if n.folder.is_some() { within(n.path(), f) } else { f == n.id };
         let wired = |out: bool, kind: Wire| -> BTreeMap<&str, Vec<String>> {
             let mut far: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-            for ((a, b, k), e) in &self.graph.edges {
+            let shown = self.calls.as_ref().map_or(&self.graph, |c| &c.graph);
+            for ((a, b, k), e) in &shown.edges {
                 let (near, other) = if out { (a, b) } else { (b, a) };
                 if *k == kind && mine(near) && !mine(other) {
                     far.entry(other).or_default().extend(e.names.iter().cloned());
@@ -1960,14 +2093,25 @@ impl App {
                 egui::ScrollArea::vertical().max_height(area.height() - 34.0).show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
                     ui.set_width(PANEL - 32.0);
-                    ui.label(egui::RichText::new(file_name(n.path())).font(medium(18.0)).color(p.fg));
-                    let dir = parent(n.path());
-                    if !dir.is_empty() {
+                    let path = self.real(n.path());
+                    ui.label(egui::RichText::new(file_name(&path)).font(medium(18.0)).color(p.fg));
+                    let dir = parent(&path);
+                    if path != n.path() {
+                        // Out of its folder: the way to it there.
+                        link(ui, &format!("{dir}/"), &path, p.mute, &mut go);
+                    } else if !dir.is_empty() {
                         link(ui, dir, &format!("{dir}/"), p.mute, &mut go);
                     }
                     if n.folder.is_some() {
                         ui.add_space(8.0);
                         link(ui, "Enter", &n.id, p.fg, &mut go);
+                    }
+                    if inside {
+                        // A file's functions, and its code as a whole.
+                        ui.add_space(8.0);
+                        link(ui, "Enter", &format!("{}/", n.id), p.fg, &mut go);
+                        let text = egui::RichText::new("Code").font(mono(11.0)).color(p.fg);
+                        code = ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                     }
                     if n.facts.is_some() {
                         ui.add_space(8.0);
@@ -2002,14 +2146,14 @@ impl App {
                             if ears.is_empty() {
                                 ui.label(egui::RichText::new("no listeners found").font(mono(11.0)).color(p.mute));
                             }
-                            ears.iter().for_each(|h| link(ui, h, h, p.fg, &mut go));
+                            ears.iter().for_each(|h| link(ui, &self.real(h), h, p.fg, &mut go));
                         });
                     }
                     for (t, out, kind) in [("Listens to", false, Wire::Event), ("Used by", true, Wire::Import), ("Uses", false, Wire::Import)] {
                         let list = wired(out, kind);
                         if !list.is_empty() {
                             title(ui, t, list.len());
-                            list.keys().for_each(|h| link(ui, h, h, p.fg, &mut go));
+                            list.keys().for_each(|h| link(ui, &self.real(h), h, p.fg, &mut go));
                         }
                     }
                 });
@@ -2020,6 +2164,9 @@ impl App {
         }
         if focus {
             self.toggle_focus(view);
+        }
+        if code {
+            self.open_node(i, view);
         }
         match go {
             Some(dir) if dir.ends_with('/') => self.goto(dir.trim_end_matches('/'), view, now),
@@ -2104,6 +2251,7 @@ impl eframe::App for App {
         let view = self.side_input(ui, all);
         self.step_parked();
         self.take_updates(now, view);
+        self.take_work(view, now, &ctx);
         if let Some(level) = self.going.take() {
             self.goto(&level, view, now);
         }
@@ -2157,7 +2305,13 @@ impl eframe::App for App {
         }
         let level = self.level.clone();
         // Indices don't survive a change of level.
-        let hover = self.input(ui, view, now).filter(|_| level == self.level);
+        let hover = match self.map.is_some() {
+            true => {
+                busy |= self.map_input(ui, view, now, dt);
+                None
+            }
+            false => self.input(ui, view, now).filter(|_| level == self.level),
+        };
         if let Some(t) = self.fly {
             let k = 1.0 - (-dt * 7.0).exp();
             self.cam.center += (t.center - self.cam.center) * k;
@@ -2172,7 +2326,9 @@ impl eframe::App for App {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        if self.scene.nodes.iter().any(|n| !n.gone(now)) {
+        if self.map.is_some() {
+            self.map_draw(ui, view, &p);
+        } else if self.scene.nodes.iter().any(|n| !n.gone(now)) {
             busy |= self.show_patch(ui, view, hover, &p, (now, dt), stirring);
         } else {
             self.cover(ui, view, &p);
@@ -2221,7 +2377,12 @@ mod tests {
 
     fn window(dir: &Path) -> Harness<'static, App> {
         let dir = dir.to_path_buf();
-        Harness::builder().with_size(SIZE).with_pixels_per_point(2.0).with_step_dt(1.0 / 60.0).wgpu().build_eframe(move |cc| App::new(cc, Some(dir), None, None))
+        // Follow would take the view away from what most tests look at; `follows_work` turns it on.
+        Harness::builder().with_size(SIZE).with_pixels_per_point(2.0).with_step_dt(1.0 / 60.0).wgpu().build_eframe(move |cc| {
+            let mut a = App::new(cc, Some(dir), None, None);
+            a.follow = false;
+            a
+        })
     }
 
     fn shot(h: &mut Harness<'_, App>, name: &str) -> image::RgbaImage {
@@ -3015,6 +3176,433 @@ exec cat"#;
     }
 
     /// A folder that a level both uses and is used by stands next to it once, by what it does most.
+    /// With Follow on, the view goes to what an agent starts work on, and to files as they change; not while a file is open.
+    #[test]
+    fn follows_work() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-follow-{}", std::process::id()));
+        for d in ["src/ui", "lib", ".git"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join("src/ui/list.js"), "export const list = [];\n").unwrap();
+        std::fs::write(dir.join("src/ui/menu.js"), "export const menu = [];\n").unwrap();
+        std::fs::write(dir.join("src/main.js"), "import { list } from './ui/list.js';\nlist;\n").unwrap();
+        std::fs::write(dir.join("lib/a.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(dir.join("lib/b.js"), "export const b = 1;\n").unwrap();
+        let mut h = window(&dir);
+        h.state_mut().follow = true;
+        until(&mut h, "bake", |a| a.graph.nodes.len() == 5 && a.baking.is_none());
+        h.run_steps(120);
+        let view = Rect::from_min_size(Pos2::ZERO, SIZE);
+        let in_view = |a: &App, id: &str| a.scene.get(id).is_some_and(|n| view.contains_rect(View { screen: view, cam: a.cam }.rect(n.rect)));
+        let top = h.state().level.clone();
+
+        // An agent starts on a file a level down: the view goes there.
+        let s = h.state().shared.clone();
+        s.apply(&json!({ "do": "mark", "path": "src/ui/list.js", "state": "working", "text": "sorting" }));
+        until(&mut h, "there", |a| a.level == "src/ui");
+        h.run_steps(120);
+        assert!(in_view(h.state(), "src/ui/list.js"));
+        // The same mark again is nothing new.
+        h.state_mut().goto(&top, view, 0.0);
+        h.run_steps(60);
+        s.apply(&json!({ "do": "mark", "path": "src/ui/list.js", "state": "working", "text": "still sorting" }));
+        h.run_steps(60);
+        assert_eq!(h.state().level, top, "only what is new is followed");
+
+        // A plan with a note for a file that exists is work on it too.
+        s.apply(&json!({ "do": "plan", "nodes": [{ "path": "lib/a.js", "note": "Exports two" }] }));
+        until(&mut h, "planned", |a| a.level == "lib");
+        h.run_steps(120);
+        assert!(in_view(h.state(), "lib/a.js"));
+
+        // Reading a file: the view stays.
+        let i = h.state().scene.index["lib/b.js"];
+        h.state_mut().open_node(i, view);
+        h.run_steps(60);
+        s.apply(&json!({ "do": "mark", "path": "src/ui/menu.js", "state": "working", "text": "a menu" }));
+        h.run_steps(60);
+        assert_eq!((h.state().level.as_str(), h.state().open), ("lib", Some(i)), "an open file keeps the view");
+
+        // Off, it stays too.
+        h.key_press(Key::Escape);
+        h.run_steps(30);
+        h.key_press(Key::L);
+        h.run_steps(5);
+        assert!(!h.state().follow);
+        s.apply(&json!({ "do": "mark", "path": "src/main.js", "state": "working", "text": "mounting" }));
+        h.run_steps(60);
+        assert_eq!(h.state().level, "lib");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An agent at work in another worktree, from a terminal of its own: with Follow on, the patch goes to that worktree
+    /// and to the files as they are written. Back in your own, more saves there leave you where you are.
+    #[test]
+    fn follows_work_in_a_worktree() {
+        let base = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-wtwork-{}", std::process::id()));
+        let main = base.join("proj");
+        for d in ["src", "lib"] {
+            std::fs::create_dir_all(main.join(d)).unwrap();
+        }
+        std::fs::write(main.join("src/a.js"), "import { b } from '../lib/b.js';\nb;\n").unwrap();
+        std::fs::write(main.join("lib/b.js"), "export const b = 1;\n").unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().map(|o| o.status.success());
+            assert!(ok.unwrap_or(false), "git {args:?}");
+        };
+        git(&main, &["init", "-q", "-b", "main"]);
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-qm", "one"]);
+        git(&main, &["worktree", "add", "-q", "-b", "agent", "../proj-agent"]);
+        let side = base.join("proj-agent");
+
+        let mut h = window(&main);
+        h.state_mut().follow = true;
+        until(&mut h, "bake", |a| a.graph.nodes.len() == 2 && a.baking.is_none());
+        until(&mut h, "both worktrees watched", |a| a.worktree_list().len() == 2);
+        std::thread::sleep(Duration::from_millis(500));
+
+        // The agent writes in its own worktree.
+        std::fs::write(side.join("lib/c.js"), "export const c = 2;\n").unwrap();
+        std::fs::write(side.join("lib/b.js"), "import { c } from './c.js';\nexport const b = c;\n").unwrap();
+        until(&mut h, "over there", |a| a.root.as_deref() == Some(side.as_path()) && a.scene.get("lib/c.js").is_some_and(|n| n.alive()));
+        h.run_steps(120);
+        let a = h.state();
+        assert_eq!(a.level, "lib");
+        assert!(a.log.iter().any(|l| l.1 == "work in" && l.2 == "proj-agent"), "it says where it went: {:?}", a.log);
+        shot(&mut h, "worktree-work");
+
+        // Back home by hand; the agent saves again, and you stay.
+        let ctx = h.ctx.clone();
+        h.state_mut().open_worktree(main.clone(), &ctx);
+        until(&mut h, "home", |a| a.root.as_deref() == Some(main.as_path()) && a.baking.is_none());
+        std::fs::write(side.join("lib/c.js"), "export const c = 3;\n").unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(2500) {
+            std::thread::sleep(Duration::from_millis(10));
+            h.step();
+        }
+        assert_eq!(h.state().root.as_deref(), Some(main.as_path()), "only the start of work takes you there");
+        drop(h);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Emitters is a level of its own: every file that emits or listens, out of its folder, wired by events alone.
+    #[test]
+    fn emitters_view() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-events-{}", std::process::id()));
+        for d in ["src/net", "src/ui/list", "src/ui/chart", "lib", ".git"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join("src/bus.js"), "export const bus = new EventTarget();\n").unwrap();
+        std::fs::write(dir.join("src/net/loader.js"), "import { bus } from '../bus.js';\nexport function load() { bus.emit('loaded', []); }\n").unwrap();
+        std::fs::write(dir.join("src/ui/list/list.js"), "import { bus } from '../../bus.js';\nbus.on('loaded', (items) => items);\n").unwrap();
+        std::fs::write(dir.join("src/ui/chart/chart.js"), "import { bus } from '../../bus.js';\nbus.on('loaded', (items) => items.length);\n").unwrap();
+        std::fs::write(dir.join("lib/quiet.js"), "export const quiet = 1;\n").unwrap();
+        let mut h = window(&dir);
+        until(&mut h, "bake", |a| a.graph.nodes.len() == 5 && a.baking.is_none());
+        h.run_steps(120);
+        let level = h.state().level.clone();
+
+        h.get_by_label("Emitters").click();
+        h.run_steps(120);
+        let a = h.state();
+        assert_eq!((a.level.as_str(), a.filter), (EVENTS, Filter::Emitters));
+        let files: BTreeSet<String> = a.scene.nodes.iter().filter(|n| n.alive()).map(|n| a.real(&n.id)).collect();
+        let want: BTreeSet<String> = ["src/net/loader.js", "src/ui/list/list.js", "src/ui/chart/chart.js"].map(String::from).into();
+        assert_eq!(files, want, "only who emits and who listens, from every folder");
+        let loader = events::device("src/net/loader.js");
+        let heard = |a: &App, to: &str| a.scene.cords.values().any(|c| c.dying.is_none() && c.kind == Wire::Event && a.scene.nodes[c.from].id == loader && a.scene.nodes[c.to].id == events::device(to));
+        assert!(heard(a, "src/ui/list/list.js") && heard(a, "src/ui/chart/chart.js"), "the emitter wired to both listeners");
+        assert!(a.scene.cords.values().all(|c| c.kind == Wire::Event), "events alone");
+        let top = |a: &App, f: &str| a.scene.get(&events::device(f)).unwrap().home.top();
+        assert!(top(a, "src/net/loader.js") < top(a, "src/ui/list/list.js"), "the emitter above its listeners");
+        assert_eq!(a.trail().last().map(String::as_str), Some(EVENTS));
+        assert_eq!(h.get_all_by_label("Emitters").count(), 2, "the filter, and the breadcrumb");
+        shot(&mut h, "emitters-0");
+
+        // Its panel names the files as they are, and the way to one in its folder.
+        let i = h.state().scene.index[&loader];
+        let view = Rect::from_min_size(Pos2::ZERO, SIZE);
+        h.state_mut().select(i, view);
+        h.run_steps(30);
+        h.get_by_label("src/ui/list/list.js");
+        shot(&mut h, "emitters-1-panel");
+        h.get_by_label("src/net/").click();
+        h.run_steps(90);
+        let a = h.state();
+        assert_eq!((a.level.as_str(), a.filter), ("src/net", Filter::All), "out to the file's folder");
+        assert!(a.selected.is_some_and(|i| a.scene.nodes[i].id == "src/net/loader.js"));
+
+        // And All, Esc or U go back where it came from.
+        h.get_by_label("Emitters").click();
+        h.run_steps(30);
+        h.key_press(Key::Escape);
+        h.run_steps(30);
+        assert_eq!((h.state().level.as_str(), h.state().filter), ("src/net", Filter::All));
+        h.get_by_label("Emitters").click();
+        h.run_steps(30);
+        h.get_by_label("All").click();
+        h.run_steps(30);
+        assert_eq!(h.state().level, "src/net");
+        let _ = level;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Up from the top level is the map: regions for folders, buildings for files, moved at the window's edge.
+    #[test]
+    fn map() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-map-{}", std::process::id()));
+        for d in ["src/deep", "docs", ".git"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join("src/a.js"), format!("export function a() {{}}\n{}", "// a\n".repeat(300))).unwrap();
+        std::fs::write(dir.join("src/b.js"), "import { a } from './a.js';\na();\n").unwrap();
+        std::fs::write(dir.join("src/deep/c.js"), "export const c = 1;\n").unwrap();
+        std::fs::write(dir.join("docs/d.js"), "export const d = 1;\n").unwrap();
+        std::fs::write(dir.join("main.js"), "import { c } from './src/deep/c.js';\nc;\n").unwrap();
+        let mut h = window(&dir);
+        until(&mut h, "bake", |a| a.graph.nodes.len() == 5 && a.baking.is_none());
+        h.run_steps(150);
+        let view = Rect::from_min_size(Pos2::ZERO, SIZE);
+        let level = h.state().level.clone();
+        h.key_press(Key::U);
+        h.run_steps(120);
+        let a = h.state();
+        let m = a.map.as_ref().expect("up from the top is the map");
+        assert!(a.scene.nodes.is_empty(), "the level is left");
+        assert_eq!(m.land.buildings.len(), 5);
+        h.get_by_label("Map");
+        shot(&mut h, "map-0");
+
+        let at = |h: &Harness<'_, App>, path: &str| {
+            let a = h.state();
+            View { screen: view, cam: a.cam }.pos(a.map.as_ref().unwrap().land.rect_of(path).unwrap().min + vec2(6.0, 8.0))
+        };
+        let click = |h: &mut Harness<'_, App>, p: Pos2, times: usize| {
+            h.event(egui::Event::PointerMoved(p));
+            h.step();
+            for _ in 0..times {
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+                }
+                h.step();
+            }
+            h.run_steps(90);
+        };
+
+        // A building picked shows what it imports and what imports it.
+        let p = at(&h, "src/b.js") + vec2(4.0, 4.0);
+        click(&mut h, p, 1);
+        assert!(h.state().map.as_ref().unwrap().picked.is_some(), "b.js is picked");
+        shot(&mut h, "map-1-picked");
+
+        // Close in, the pointer at the right edge moves the view, and stops at the end of the map.
+        h.state_mut().cam.span = 1.0 / 4.0;
+        let x = h.state().cam.center.x;
+        h.event(egui::Event::PointerMoved(pos2(SIZE.x - 3.0, SIZE.y * 0.5)));
+        h.run_steps(20);
+        let moved = h.state().cam.center.x;
+        assert!(moved > x + 20.0, "edge scroll: {x} to {moved}");
+        h.event(egui::Event::PointerMoved(view.center()));
+        h.run_steps(5);
+        let still = h.state().cam.center;
+        h.run_steps(5);
+        assert_eq!(h.state().cam.center, still, "away from the edge it stays");
+
+        // Down into a region.
+        h.key_press(Key::F);
+        h.run_steps(90);
+        let p = at(&h, "src/deep");
+        click(&mut h, p, 2);
+        let a = h.state();
+        assert!(a.map.is_none());
+        assert_eq!(a.level, "src/deep");
+        assert!(a.scene.get("src/deep/c.js").is_some());
+
+        // Up and up again is the map, and Esc goes back down where it was.
+        for _ in 0..4 {
+            if h.state().map.is_some() {
+                break;
+            }
+            h.key_press(Key::U);
+            h.run_steps(30);
+        }
+        assert!(h.state().map.is_some());
+        h.key_press(Key::Escape);
+        h.run_steps(90);
+        assert_eq!((h.state().map.is_none(), h.state().level.as_str()), (true, level.as_str()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `MENTAT_MAP=/project MENTAT_PNG=/dir cargo test map_view`: a real project's map, as a picture.
+    #[test]
+    fn map_view() {
+        let Ok(dir) = std::env::var("MENTAT_MAP") else { return };
+        let mut h = window(Path::new(&dir));
+        until(&mut h, "bake", |a| !a.graph.nodes.is_empty() && a.baking.is_none());
+        h.run_steps(60);
+        let view = Rect::from_min_size(Pos2::ZERO, SIZE);
+        let t = Instant::now();
+        h.state_mut().open_map(view);
+        println!("map: {:?}", t.elapsed());
+        h.run_steps(240);
+        let m = h.state().map.as_ref().unwrap();
+        println!("{} regions, {} buildings, {:?}", m.land.regions.len(), m.land.buildings.len(), m.land.bounds.size());
+        shot(&mut h, "map-view");
+        let t = Instant::now();
+        h.run_steps(60);
+        println!("60 frames: {:?}", t.elapsed());
+    }
+
+    /// `MENTAT_EVENTS=/project MENTAT_PNG=/dir cargo test events_of`: a real project's events level, as a picture.
+    #[test]
+    fn events_of() {
+        let Ok(dir) = std::env::var("MENTAT_EVENTS") else { return };
+        let mut h = window(Path::new(&dir));
+        until(&mut h, "bake", |a| !a.graph.nodes.is_empty() && a.baking.is_none());
+        h.run_steps(60);
+        h.get_by_label("Emitters").click();
+        h.run_steps(240);
+        let a = h.state();
+        println!("{}: {} devices, {} cords", a.level == EVENTS, a.scene.nodes.iter().filter(|n| n.alive()).count(), a.scene.cords.len());
+        for n in a.scene.nodes.iter().filter(|n| n.alive()) {
+            println!("  {}", a.real(&n.id));
+        }
+        shot(&mut h, "events-of");
+    }
+
+    /// `MENTAT_ENTER=/project:folder:file cargo test enter_by_hand`: into a real folder, then a double-click on a file there.
+    #[test]
+    fn enter_by_hand() {
+        let Ok(spec) = std::env::var("MENTAT_ENTER") else { return };
+        let mut it = spec.split(':');
+        let (dir, folder, file) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+        let mut h = window(Path::new(dir));
+        until(&mut h, "bake", |a| !a.graph.nodes.is_empty() && a.baking.is_none());
+        h.run_steps(60);
+        let view = Rect::from_min_size(Pos2::ZERO, SIZE);
+        h.state_mut().goto(folder, view, 0.0);
+        h.run_steps(240);
+        let a = h.state();
+        let n = a.scene.get(file).unwrap_or_else(|| panic!("{file} not a device on {}", a.level));
+        let p = View { screen: view, cam: a.cam }.pos(n.rect.center());
+        println!("level {}, {file} at {p:?}, has functions: {}", a.level, a.has_level(file));
+        h.event(egui::Event::PointerMoved(p));
+        h.step();
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            }
+            h.step();
+        }
+        h.run_steps(240);
+        let a = h.state();
+        println!("after double-click: level {}, open {:?}, {} devices", a.level, a.open, a.scene.nodes.iter().filter(|n| n.alive()).count());
+        shot(&mut h, "enter-by-hand");
+    }
+
+    /// `MENTAT_FILE=/project:path/in/it MENTAT_PNG=/dir cargo test file_view`: a real file's level, as a picture.
+    #[test]
+    fn file_view() {
+        let Ok(spec) = std::env::var("MENTAT_FILE") else { return };
+        let (dir, file) = spec.split_once(':').unwrap();
+        let mut h = window(Path::new(dir));
+        until(&mut h, "bake", |a| a.graph.nodes.contains_key(file));
+        h.run_steps(60);
+        let view = Rect::from_min_size(Pos2::ZERO, SIZE);
+        let t = Instant::now();
+        h.state_mut().goto(file, view, 0.0);
+        println!("into {file}: {:?}", t.elapsed());
+        h.run_steps(240);
+        let a = h.state();
+        println!("{}: {} devices, {} cords", a.level, a.scene.nodes.iter().filter(|n| n.alive()).count(), a.scene.cords.len());
+        let name = file.replace('/', "-");
+        shot(&mut h, &format!("file-{name}"));
+        let t = Instant::now();
+        h.run_steps(60);
+        println!("60 frames: {:?}", t.elapsed());
+    }
+
+    /// A file with functions is a level of its own: functions as devices, calls as cords, and up again.
+    #[test]
+    fn functions() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-functions-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("src/gpu.js"), "export function gpu() {\n  return 1;\n}\nexport function spare() {}\n").unwrap();
+        let body = "  // work\n".repeat(8);
+        std::fs::write(
+            dir.join("src/draw.js"),
+            format!("import {{ gpu }} from './gpu.js';\n\nexport function draw() {{\n{body}  return blur(gpu());\n}}\n\nfunction blur(x) {{\n{body}  return x;\n}}\n\nexport function paint() {{ draw(); }}\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/main.js"), "import { paint } from './draw.js';\nfunction main() { paint(); }\nmain();\n").unwrap();
+        let mut h = window(&dir);
+        until(&mut h, "bake", |a| a.scene.get("src/draw.js").is_some());
+        h.run_steps(150);
+        let view = Rect::from_min_size(Pos2::ZERO, SIZE);
+        let at = |h: &Harness<'_, App>, id: &str| {
+            let a = h.state();
+            View { screen: view, cam: a.cam }.pos(a.scene.get(id).unwrap_or_else(|| panic!("no {id}")).rect.center())
+        };
+        let click = |h: &mut Harness<'_, App>, p: Pos2, times: usize| {
+            h.event(egui::Event::PointerMoved(p));
+            h.step();
+            for _ in 0..times {
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+                }
+                h.step();
+            }
+            h.run_steps(90);
+        };
+        let level = h.state().level.clone();
+
+        // Into the file: one device per function, and cords for the calls.
+        let p = at(&h, "src/draw.js");
+        click(&mut h, p, 2);
+        let a = h.state();
+        assert_eq!(a.level, "src/draw.js");
+        let ids: BTreeSet<&str> = a.scene.nodes.iter().filter(|n| n.alive()).map(|n| n.id.as_str()).collect();
+        for id in ["src/draw.js/draw", "src/draw.js/blur", "src/draw.js/paint", "src/gpu.js/gpu", "src/main.js/main"] {
+            assert!(ids.contains(id), "{id} in {ids:?}");
+        }
+        assert!(!ids.contains("src/gpu.js/spare"), "nothing to do with it");
+        let cord = |a: &App, from: &str, to: &str| a.scene.cords.values().any(|c| c.dying.is_none() && a.scene.nodes[c.from].id == from && a.scene.nodes[c.to].id == to);
+        assert!(cord(a, "src/draw.js/blur", "src/draw.js/draw") && cord(a, "src/gpu.js/gpu", "src/draw.js/draw") && cord(a, "src/draw.js/paint", "src/main.js/main"));
+        assert_eq!(a.trail().last().map(String::as_str), Some("src/draw.js"));
+        shot(&mut h, "functions-0");
+
+        // A function opens as its own lines, counted as in the file.
+        let p = at(&h, "src/draw.js/blur");
+        click(&mut h, p, 2);
+        let a = h.state();
+        let i = a.open.expect("blur is open");
+        let f = a.scene.nodes[i].facts.as_ref().unwrap();
+        assert_eq!((f.start, f.lines[0].text.as_str()), (14, "function blur(x) {"));
+        assert_eq!(a.function_of(i), Some(("src/draw.js".into(), 14)));
+        shot(&mut h, "functions-1-open");
+
+        // Up, back to the folder, with the file where it was.
+        h.key_press(Key::Escape);
+        h.run_steps(30);
+        h.key_press(Key::U);
+        h.run_steps(120);
+        let a = h.state();
+        assert_eq!(a.level, level);
+        assert!(a.calls.is_none() && a.scene.get("src/draw.js").is_some_and(|n| n.alive()));
+
+        // The panel's Code reads the whole file, without going in.
+        let i = a.scene.index["src/draw.js"];
+        h.state_mut().selected = Some(i);
+        h.run_steps(30);
+        h.get_by_label("Code").click();
+        h.run_steps(90);
+        let a = h.state();
+        assert_eq!((a.level.as_str(), a.open), (level.as_str(), Some(i)));
+    }
+
     /// One file fills the window, scrolls as code, and Esc or Close takes it back to how it was.
     #[test]
     fn focus() {
@@ -3092,7 +3680,7 @@ exec cat"#;
     /// The map in the corner comes when the view shows only part of the level, and moves the view.
     #[test]
     fn minimap() {
-        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-map-{}", std::process::id()));
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-land-{}", std::process::id()));
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         for i in 0..24 {
             let uses = if i > 0 { format!("import {{ f{} }} from './f{}.js';\n", i / 2, i / 2) } else { String::new() };
@@ -3206,7 +3794,7 @@ exec cat"#;
             let (r, z) = (v.rect(centre), v.cam.zoom());
             let img = h.render().unwrap();
             let line = |k: usize| {
-                let top = r.top() + (HEAD + BODY_PAD + k as f32 * LINE) * z;
+                let top = r.top() + (head(z) + BODY_PAD + k as f32 * LINE) * z;
                 let (mut sum, mut at) = (0.0f64, [0.0f64; 2]);
                 for y in (top * 2.0) as u32..((top + LINE * z) * 2.0) as u32 {
                     for x in ((r.left() + 19.0 * z) * 2.0) as u32..((r.right() - 8.0 * z) * 2.0) as u32 {

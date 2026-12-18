@@ -30,10 +30,20 @@ git repository bakes the whole repository, so aliases resolve, and opens on that
 
 ## Levels
 
+Above the top level is **the map**: the whole project at once, as in an RTS. Folders are regions, one inside the other, and files are
+buildings, as big as they are long. Drag, scroll, or hold the pointer at the edge of the window to move over it. Click a building for
+what it imports and what imports it; double-click a region to go down into that folder, or a building to go to it. U, Esc at the top,
+zooming right out there, or Map in the breadcrumb go up to it; Esc on the map goes back down to where you were.
+
 The patch shows one folder at a time. A folder inside it is one device, with a tile per file; double-click or zoom right in to enter,
 Esc, U, the breadcrumb or zooming right out to leave. A cord between folders stands for every import between them, and gets thicker
 with their number. What the folder uses from elsewhere stands at the top, and what uses it at the bottom, each named with its folder: as files up to 14,
 by folder beyond that. A folder that does both stands there once, on the side with more cords. Red and emitters show through, so a fault can be followed down from the top.
+
+Below a folder, a file of JS, TS or Rust with functions has a level of its own: each function is a device, and a cord is a call, from the
+function called to the one that calls it. Calls to and from other files are hollow devices. A double-click on the file goes in, and
+Code in its panel opens the whole file. Calls are matched by name: plain calls by imports, methods by the type or the field they are
+called on. A call through a value whose type isn't written down is left out rather than guessed.
 
 ## The patch
 
@@ -45,13 +55,21 @@ by folder beyond that. A folder that does both stands there once, on the side wi
 - **Languages**: click one at the top to leave its files out, and again for them to return. Rust starts out hidden in projects that
   are mostly something else. These choices are kept in `~/.mentat/settings.json`.
 - **Striped cords** are events. Under the pointer, the stripes march from the emitter to every listener; the panel lists them per event.
+- **Emitters** at the top is a level of its own: every file that emits or listens, from every folder, side by side, with events as the
+  only cords, from the emitter down to its listeners. Each file says which folder it is from. Its panel lists the listeners per event,
+  and its folder takes you to the file where it lives. All, Esc, U or the breadcrumb go back to where you were.
 - **Ringed light**: the file emits. **Light red**: the file is broken (syntax error, an import that isn't there, a name that
   isn't exported). A red pin on top is an import that leads nowhere.
 - **Dashed ghost**: the agent plans to write this file, and dashed cords are the ones it plans. It turns solid when the file exists.
 - **Updating**: a file that exists, in the agent's plan with a note (or a component placed on it), gets a dashed outline and
   "updating" with that note, until the file is written. Then it says done, and fades.
+- **Follow** (on at the start, L or Follow at the top to turn it off): when an agent starts work on a file (it marks the file, or plans a
+  change to it with a note), the view goes to that file's level and frames it; it does the same for files as they change. When work
+  starts in another git worktree of the project (an agent in a terminal of its own, on a branch of its own), Mentat opens that
+  worktree and follows the files there; only the start of work does that, so once you go back to yours, you stay. It leaves the
+  view alone while a file is open or a device is dragged, and goes when you are done. The choice is kept in `~/.mentat/settings.json`.
 - **Cords** are 1 point wide at every zoom.
-- **The map** in the bottom right corner shows the whole level while the view shows only part of it, with a see-through frame for what is in
+- **The map in the corner**, bottom right, shows the whole level while the view shows only part of it, with a see-through frame for what is in
   view. Click it to go there, or drag to pull the view along. It goes away when everything is in view, and while a file is open.
 - **Worktrees** of the project come first in the project menu, and in a list beside the terminal. The ones changed in the last
   10 minutes have a square. An agent often works in a worktree of its own; a click opens it on the same folder.
@@ -64,17 +82,18 @@ by folder beyond that. A folder that does both stands there once, on the side wi
 |---|---|
 | scroll, pinch | zoom; over readable code, scroll reads the code |
 | drag | pan; on a device (on its title when the code is readable), move it |
-| click or drag the map | go to that part of the level |
+| click or drag the map in the corner | go to that part of the level |
 | ctrl-drag, shift-click | pick several devices; a drag moves them all |
 | ⌘Z, R or Reset layout | undo a move, or lay the level out again; shift-click Reset layout for every level |
 | right-click | ask for a component there (or for the device under the pointer, or the picked ones) |
 | click | select: neighbours stay lit, the panel opens |
-| double-click, Enter | open a file's code, or go into a folder |
+| double-click, Enter | open a file's code, or go into a folder or a file's functions |
 | ⌘⇧F12, or Focus in the panel | focus: the file fills the window, with nothing else in it; Esc or Close goes back |
-| Esc | back out one step, then up a level |
-| U | up a level |
+| Esc | back out one step, then up a level, then to the map |
+| U | up a level; above the top, the map |
+| pointer at the window's edge | on the map, move over it |
 | ⌘J, ⌥F12 | terminal |
-| F / T / L / C / A | fit / theme / follow edits / cords straight or curved / flow along the cords |
+| F / T / L / C / A | fit / theme / follow the agent's work / cords straight or curved / flow along the cords |
 
 ## Arranging
 

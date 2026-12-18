@@ -34,11 +34,15 @@ Never use `screencapture`; the window takes its own pictures.
   responds, and is at rest again within 1.8 s after it stops.
 - **The kept patch is right**: the patch that is kept between updates is compared to one made anew, to the pixel.
 - **Speed**: a scroll in the fullest folder, and a drag, under 8 ms a frame.
+- **The map** above the top level: at rest, no frames; the pointer at the window's edge moves it, under 8 ms a frame; at the
+  end of the map it stops, with no frames while the pointer stays at the edge.
 - **RAM and VRAM**: four tours through folders, files and every text size. Each tour under 400 MB in all and
   110 MB of graphics, the glyph atlas at most 2048 square (`footprint`, macOS only), and the last two add under 15 MB. The glyph atlas is the usual
   cause: it is capped at 2048 (`GLYPHS`), and `Ink` lays text out at six sizes an octave.
 
-Last good numbers (2026-12-17, M1 Pro, 1480x920 at 2x): own project 159 MB, 78 MB graphics, 0.4 ms a frame;
+Last good numbers (2026-12-18, M1 Pro, 1480x920 at 2x): own project 157-161 MB, 76 MB graphics, 0.4 ms a frame, the map 0.35 ms;
+three.js 323-327 MB, 87 MB graphics, 111 devices at 0.48 ms a frame, the map 0.39 ms.
+Before (2026-12-17): own project 159 MB, 78 MB graphics, 0.4 ms a frame;
 three.js 313-352 MB (about 160 MB of analysis, and copies of the full glyph atlas), 39-88 MB graphics, 111 devices at 0.5-0.7 ms a frame.
 The old glyph fault (no atlas cap, text at every quarter point) gave 283 MB and 136 MB of graphics, and an atlas of 8192x2048:
 the last two checks find it.

@@ -137,6 +137,11 @@ pub struct Desk {
     unfitted: bool,
     back: Option<Cam>,
     focus: Option<super::focus::Before>,
+    calls: Option<super::funcs::Calls>,
+    map: Option<super::map::Map>,
+    working: BTreeSet<String>,
+    due: Vec<String>,
+    events_from: String,
     selected: Option<usize>,
     open: Option<usize>,
     pointed: BTreeSet<usize>,
@@ -164,6 +169,11 @@ impl App {
         swap(&mut self.cams, &mut d.cams);
         swap(&mut self.back, &mut d.back);
         swap(&mut self.focus, &mut d.focus);
+        swap(&mut self.calls, &mut d.calls);
+        swap(&mut self.map, &mut d.map);
+        swap(&mut self.working, &mut d.working);
+        swap(&mut self.due, &mut d.due);
+        swap(&mut self.events_from, &mut d.events_from);
         swap(&mut self.selected, &mut d.selected);
         swap(&mut self.open, &mut d.open);
         swap(&mut self.pointed, &mut d.pointed);
@@ -395,6 +405,32 @@ impl App {
         if self.root.as_ref().is_some_and(|r| all.iter().any(|w| w.path == *r)) { all } else { vec![] }
     }
 
+    /// With Follow on, work that starts in another worktree of this project takes the patch there: an agent in a
+    /// terminal of its own, in a worktree of its own, is still seen at work. Not while a file is open or something is
+    /// dragged; then it waits. Only the start of work: going back to your own worktree, you stay there.
+    pub(super) fn take_work(&mut self, view: Rect, now: f64, ctx: &egui::Context) {
+        let news = self.worktrees.as_ref().map(|w| std::mem::take(&mut *w.work.lock().unwrap())).unwrap_or_default();
+        for w in news.into_iter().filter(|w| w.start && self.root.as_ref() != Some(&w.tree)) {
+            self.waiting = Some(w);
+        }
+        if !self.follow {
+            self.waiting = None;
+        }
+        if self.open.is_some() || self.drag.is_some() || self.baking.is_some() {
+            return;
+        }
+        let Some(w) = self.waiting.take().filter(|w| self.root.as_ref() != Some(&w.tree)) else { return };
+        let mut level = crate::resolve::parent(&w.files[0]);
+        while !w.files.iter().all(|f| crate::tree::within(level, f)) {
+            level = crate::resolve::parent(level);
+        }
+        let level = level.to_string();
+        let name = w.tree.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.open_project(w.tree, level, Some((view, now)), ctx);
+        self.due = w.files;
+        self.log.push((now, "work in", name));
+    }
+
     /// Opens a worktree of this project on the same folder, if it has it.
     pub(super) fn open_worktree(&mut self, path: PathBuf, ctx: &egui::Context) {
         let level = if path.join(&self.level).is_dir() { self.level.clone() } else { String::new() };
@@ -414,11 +450,19 @@ impl App {
         }
         let Some(root) = &self.root else { return };
         let n = &self.scene.nodes[i];
-        let file = root.join(n.path());
+        // A function is its lines of its file.
+        let (on, start) = self.function_of(i).map_or((self.real(n.path()), None), |(f, s)| (f, Some(s)));
+        let file = root.join(on);
         // As the agent would write it itself.
         let path = self.side.of.as_ref().and_then(|d| file.strip_prefix(d).ok()).unwrap_or(&file).to_string_lossy().into_owned();
         let path = if n.folder.is_some() { format!("{path}/") } else { path };
-        let line = self.search.caret.filter(|_| self.open == Some(i)).map(|c| format!("#L{}", c.line + 1)).unwrap_or_default();
+        let first = start.unwrap_or(0);
+        let lines = n.facts.as_ref().map_or(0, |f| f.lines.len());
+        let line = match (self.search.caret.filter(|_| self.open == Some(i)), start) {
+            (Some(c), _) => format!("#L{}", first + c.line + 1),
+            (None, Some(s)) => format!("#L{}-{}", s + 1, s + lines.max(1)),
+            (None, None) => String::new(),
+        };
         let spaced = path.contains(|c: char| c.is_whitespace() || "'\"$`\\&;()*?!|<>".contains(c));
         let text = match self.side.agent() {
             Some("claude") if spaced => format!("@\"{path}\"{line} "),

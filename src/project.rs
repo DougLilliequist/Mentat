@@ -120,7 +120,7 @@ pub fn root_of(dir: &Path) -> PathBuf {
     repo.unwrap_or(&dir).to_path_buf()
 }
 
-fn skipped(dir: &str) -> bool {
+pub fn skipped(dir: &str) -> bool {
     SKIP.contains(&dir)
 }
 
@@ -280,6 +280,28 @@ mod tests {
                 println!("  ! {p}: {:?}", n.problems.iter().take(3).map(|p| (p.line, &p.msg)).collect::<Vec<_>>());
             }
             assert!(p.file("nope").is_none());
+        }
+    }
+
+    /// `MENTAT_CALLS=/project:file,file cargo test calls_of -- --nocapture`: the function level of each file.
+    #[test]
+    fn calls_of() {
+        let Ok(spec) = std::env::var("MENTAT_CALLS") else { return };
+        let (root, files) = spec.split_once(':').unwrap();
+        let mut p = Project::new(Path::new(root));
+        p.refresh();
+        let g = p.graph();
+        let t = Instant::now();
+        let all: usize = g.nodes.keys().map(|f| crate::calls::level(&g, f).edges.len()).sum();
+        let funcs: usize = g.nodes.values().map(|n| n.facts.funcs.len()).sum();
+        println!("{root}: {funcs} functions; every file's level in {:?}, {all} calls in all", t.elapsed());
+        for f in files.split(',') {
+            let t = Instant::now();
+            let l = crate::calls::level(&g, f);
+            println!("\n{f}: {} devices, {} cords, in {:?}", l.nodes.len(), l.edges.len(), t.elapsed());
+            for (k, e) in &l.edges {
+                println!("  {} → {}  {:?}", k.0, k.1, e.names);
+            }
         }
     }
 }

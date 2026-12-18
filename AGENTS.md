@@ -7,12 +7,20 @@ Mentat draws a code base as a live node patch (eframe 0.36 for window, text and 
 - `find.rs` searches text, file names and declarations. `app/search.rs` IntelliJ's keys, the find bar and the list. Longer key combinations are checked first, since egui lets shorter ones match them.
 - `term.rs` a terminal (alacritty_terminal) drawn by egui. `app/side.rs` the panel: one terminal per worktree of the project, in a list, and the projects kept ready behind it. The agent is the program in front in a terminal (`Term::foreground`). Nothing of this may run or read before the terminal is opened: Mentat has to work for people without agents.
 - `app/hand.rs` devices moved by hand, on the grid (`layout::GRID`), kept per level. `app/wish.rs` components asked for with a right-click; only `hand_over` presses Enter in the terminal.
+- `calls.rs` a file's functions and the calls in them (JS, TS, Rust; filled in by `lang.rs`), and the level of one file: its
+  functions as devices at `file/function`, calls as cords. `app/funcs.rs` puts that level on screen (`calls`); the file is a folder there.
+- `app/events.rs` the events level (`EVENTS`), which the Emitters filter opens: emitters and listeners out of their folders, as
+  `EVENTS/<path with ∕>`, through `calls` as a file's level is. `real` turns a device back into its file; `goto` keeps `filter` in step.
+- `terrain.rs` the whole project as one map: folders as regions, files as buildings. `app/map.rs` the map above the top level (`map`),
+  with its own input and drawing; `level` stays the level it was opened from. Edge scroll asks for frames only while the view moves.
 - `app/mini.rs` the map in the bottom right corner: there while the view shows only part of the level, gone while a file is open.
   A click moves the view there; a drag pulls it.
 - `app/focus.rs` one file fills the window: the open file grown (`filling`), everything else `covered`, cords left out. Esc or Close goes back
   to the view before.
 - `worktree.rs` the other git worktrees of the project, for the project menu and the list beside the terminal: a thread reads
-  `git worktree list` and file times every 15 s, and wakes the window only when what those lists show changes.
+  `git worktree list` and file times every 15 s, and wakes the window only when what those lists show changes. It also watches
+  each worktree (notify) and reports source files as they change (`Work`); `start` is the first change after `QUIET`. With Follow
+  on, `take_work` (`app/side.rs`) opens the worktree where work starts and follows its files (`due`, once it is read).
 - `link.rs` the socket between window and agent. `mcp.rs` the stdio server; it analyses the project itself and only sends visual commands over the socket.
 
 ## Checks
