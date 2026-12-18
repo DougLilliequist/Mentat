@@ -50,7 +50,9 @@ by folder beyond that. A folder that does both stands there once, on the side wi
 - **Dashed ghost**: the agent plans to write this file, and dashed cords are the ones it plans. It turns solid when the file exists.
 - **Updating**: a file that exists, in the agent's plan with a note (or a component placed on it), gets a dashed outline and
   "updating" with that note, until the file is written. Then it says done, and fades.
-- **Cords** are 2 points wide at every zoom.
+- **Cords** are 1 point wide at every zoom.
+- **The map** in the bottom right corner shows the whole level while the view shows only part of it, with a see-through frame for what is in
+  view. Click it to go there, or drag to pull the view along. It goes away when everything is in view, and while a file is open.
 - **Worktrees** of the project come first in the project menu, and in a list beside the terminal. The ones changed in the last
   10 minutes have a square. An agent often works in a worktree of its own; a click opens it on the same folder.
 - **Hollow devices** above and below a folder's own are files from elsewhere: above what it uses, below what uses it. They show
@@ -62,11 +64,13 @@ by folder beyond that. A folder that does both stands there once, on the side wi
 |---|---|
 | scroll, pinch | zoom; over readable code, scroll reads the code |
 | drag | pan; on a device (on its title when the code is readable), move it |
+| click or drag the map | go to that part of the level |
 | ctrl-drag, shift-click | pick several devices; a drag moves them all |
 | ⌘Z, R or Reset layout | undo a move, or lay the level out again; shift-click Reset layout for every level |
 | right-click | ask for a component there (or for the device under the pointer, or the picked ones) |
 | click | select: neighbours stay lit, the panel opens |
 | double-click, Enter | open a file's code, or go into a folder |
+| ⌘⇧F12, or Focus in the panel | focus: the file fills the window, with nothing else in it; Esc or Close goes back |
 | Esc | back out one step, then up a level |
 | U | up a level |
 | ⌘J, ⌥F12 | terminal |

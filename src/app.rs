@@ -2,7 +2,9 @@
 
 mod search;
 mod side;
+mod focus;
 mod hand;
+mod mini;
 mod wish;
 
 use crate::gpu::{self, Box2, Cord as CordStyle, Frame, Wire2};
@@ -38,6 +40,11 @@ const DONE: f64 = 10.0;
 const REVEAL: f64 = 0.62;
 const GLYPHS: usize = 2048;
 const FLOW: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// The patch's part of the window, between header and footer.
+fn canvas(view: Rect) -> Rect {
+    Rect::from_min_max(pos2(view.left(), view.top() + HEADER), pos2(view.right(), view.bottom() - FOOTER))
+}
 
 fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
@@ -224,7 +231,7 @@ impl Dots {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 struct Cam {
     center: Pos2,
     /// World units per point. Moving this and `center` in step reads as one straight move.
@@ -337,6 +344,10 @@ pub struct App {
     cut_at: f64,
     /// A level to go to as soon as there's a frame to do it in.
     going: Option<String>,
+    /// How far the map in the corner is in: 0 out of sight, 1 there.
+    mini: f32,
+    /// The open file fills the window, and this is how it was before.
+    focus: Option<focus::Before>,
 }
 
 /// What the person chose, kept between runs: `cords`, and `hidden` languages per project.
@@ -458,6 +469,8 @@ impl App {
             cut: false,
             cut_at: f64::MIN,
             going: None,
+            mini: 0.0,
+            focus: None,
         };
         if terminal.is_some() {
             (app.side.on, app.side.focused) = (true, true);
@@ -769,7 +782,7 @@ impl App {
     fn leave_scene(&mut self) {
         self.cut = true;
         self.scene = Scene::default();
-        (self.selected, self.open, self.back) = (None, None, None);
+        (self.selected, self.open, self.back, self.focus) = (None, None, None, None);
         // A scroll that is still rolling was meant for the last level.
         if let Some(w) = &mut self.wheel {
             w.0 = Wheel::Spent;
@@ -846,9 +859,15 @@ impl App {
         HEADER + if self.tree.up(&self.level).is_some() { 24.0 } else { 0.0 }
     }
 
+    /// Points the patch has to show things in, between the margins.
+    fn space(&self, view: Rect, panel: bool) -> Vec2 {
+        let side = if panel { PANEL + MARGIN } else { 0.0 };
+        vec2(view.width() - MARGIN * 2.0 - side, view.height() - self.header() - FOOTER - 28.0).max(vec2(80.0, 80.0))
+    }
+
     fn show(&self, world: Rect, view: Rect, max_zoom: f32, panel: bool) -> Cam {
         let side = if panel { PANEL + MARGIN } else { 0.0 };
-        let room = vec2(view.width() - MARGIN * 2.0 - side, view.height() - self.header() - FOOTER - 28.0).max(vec2(80.0, 80.0));
+        let room = self.space(view, panel);
         let span = (world.width() / room.x).max(world.height() / room.y).max(1.0 / max_zoom);
         // The middle of the free area, not of the window.
         let off = vec2(side * 0.5, (FOOTER - self.header()) * 0.5);
@@ -893,7 +912,7 @@ impl App {
         }
         (self.selected, self.open) = (Some(i), Some(i));
         self.scene.nodes[i].target = self.reading(i, view);
-        self.fly = Some(self.show(self.scene.nodes[i].target, view, 15.0 / FONT, true));
+        self.fly = Some(self.show(self.scene.nodes[i].target, view, 15.0 / FONT, self.focus.is_none()));
         self.fitted = false;
         if self.scene.nodes[i].facts.is_some() {
             self.opened();
@@ -902,6 +921,9 @@ impl App {
 
     /// An open file grows over its neighbours to as much code as the window can show.
     fn reading(&self, i: usize, view: Rect) -> Rect {
+        if self.focused() == Some(i) {
+            return self.filling(i, view);
+        }
         let n = &self.scene.nodes[i];
         let Some(f) = &n.facts else { return n.home };
         let code = (f.lines.len() + 1) as f32 * LINE + HEAD + BODY_PAD * 2.0;
@@ -911,6 +933,9 @@ impl App {
 
     /// Under the open file.
     fn covered(&self, i: usize) -> bool {
+        if let Some(o) = self.focused() {
+            return o != i;
+        }
         self.open.is_some_and(|o| o != i && self.scene.nodes[o].rect.expand(3.0).intersects(self.scene.nodes[i].rect))
     }
 
@@ -932,10 +957,13 @@ impl App {
     fn input(&mut self, ui: &mut egui::Ui, view: Rect, now: f64) -> Option<usize> {
         let ctx = ui.ctx().clone();
         let v = View { screen: view, cam: self.cam };
-        let canvas = Rect::from_min_max(pos2(view.left(), view.top() + HEADER), pos2(view.right(), view.bottom() - FOOTER));
-        let r = ui.interact(canvas, ui.id().with("patch"), Sense::click_and_drag());
+        let r = ui.interact(canvas(view), ui.id().with("patch"), Sense::click_and_drag());
         let pointer = r.hover_pos();
-        let hover = pointer.and_then(|p| self.node_at(v.world(p), now));
+        // In focus there is one file, and all of the patch is it.
+        let hover = match self.focused() {
+            Some(i) => pointer.map(|_| i),
+            None => pointer.and_then(|p| self.node_at(v.world(p), now)),
+        };
 
         let level = self.level.clone();
         let typing = self.search_keys(&ctx, view, now);
@@ -950,7 +978,8 @@ impl App {
             return None;
         }
 
-        if self.dragging(&r, v, now) {
+        if self.focus.is_some() {
+        } else if self.dragging(&r, v, now) {
             ctx.set_cursor_icon(if self.framed().is_some() { egui::CursorIcon::Crosshair } else { egui::CursorIcon::Grabbing });
         } else if r.dragged() {
             self.cam.center -= r.drag_delta() * self.cam.span;
@@ -1002,6 +1031,7 @@ impl App {
             // What a scroll does is settled when it starts, so zooming in never turns into scrolling halfway.
             let latched = self.wheel.filter(|w| now - w.1 < 0.18).map(|w| w.0);
             let mode = latched.unwrap_or(match hover {
+                Some(i) if self.focused() == Some(i) => Wheel::Code(i),
                 Some(i) if self.scene.nodes[i].facts.is_some() && FONT * self.cam.zoom() >= READABLE && v.world(p).y > self.scene.nodes[i].rect.top() + HEAD => Wheel::Code(i),
                 _ => Wheel::Zoom,
             });
@@ -1012,7 +1042,7 @@ impl App {
                     let n = &mut self.scene.nodes[i];
                     let lines = n.facts.as_ref().map_or(0, |f| f.lines.len()) as f32;
                     let cols = n.facts.iter().flat_map(|f| &f.lines).map(|l| l.cols).max().unwrap_or(0) as f32;
-                    let room = vec2(WIDTH - 24.0, n.rect.height() - HEAD - BODY_PAD * 2.0);
+                    let room = vec2(n.rect.width() - 24.0, n.rect.height() - HEAD - BODY_PAD * 2.0);
                     let limit = (vec2(cols * FONT * 0.6, lines * LINE) - room).max(Vec2::ZERO);
                     let was = n.scroll;
                     n.scroll = (n.scroll - scroll * self.cam.span).clamp(Vec2::ZERO, limit);
@@ -1055,7 +1085,9 @@ impl App {
         }
         let key = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
         if key(Key::Escape) {
-            if self.open.is_some() {
+            if self.focus.is_some() {
+                self.unfocus();
+            } else if self.open.is_some() {
                 self.close(view);
             } else if self.selected.take().is_some() {
             } else if !self.pointed.is_empty() || self.filter != Filter::All {
@@ -1155,7 +1187,7 @@ impl App {
             reals(&[n.scroll.x, n.scroll.y]);
         }
         (self.scene.version, &self.root, &self.level, hover, self.selected, self.open, &self.pointed, self.filter).hash(&mut h);
-        (self.straight, self.flow, self.motion.crisp(), self.baking.is_some(), self.holding()).hash(&mut h);
+        (self.straight, self.flow, self.motion.crisp(), self.baking.is_some(), self.holding(), self.focus.is_some()).hash(&mut h);
         let hit = |c: &crate::find::Hit| (c.line, c.start, c.end);
         self.search.caret.as_ref().map(hit).hash(&mut h);
         if let Some(b) = &self.search.bar {
@@ -1252,7 +1284,7 @@ impl App {
             let way = c.way.0;
             let path = [a, pos2(a.x, way.y1), pos2(way.x, way.y1), pos2(way.x, way.y2), pos2(b.x, way.y2), b];
             let reach = if self.straight { Rect::from_points(&path) } else { Rect::from_two_pos(a, b).expand(270.0) };
-            if !reach.intersects(seen) || now < c.born {
+            if !reach.intersects(seen) || now < c.born || self.focus.is_some() {
                 continue;
             }
             let written = ease_out_expo((now - c.born) / WRITE);
@@ -1294,7 +1326,7 @@ impl App {
                 _ => CordStyle::Solid,
             };
             // At any zoom: what tells cords apart is their tone and their stripes.
-            let width = 2.0;
+            let width = 1.0;
             let color2 = match style {
                 CordStyle::Dashed => Color32::TRANSPARENT,
                 // How strong the light is, for the shader, which dithers by it.
@@ -1523,7 +1555,8 @@ impl App {
                     Ink::line(paint, dir, 7.0 * z, mono, mix(p.bg, p.mute, dim)).draw(&paint.with_clip_rect(body), at, crisp);
                 }
                 let tag = match (&n.facts, &n.folder) {
-                    _ if visitor => None,
+                    // Close is there instead.
+                    _ if visitor || self.focused() == Some(i) => None,
                     (Some(f), _) => Some(format!("{} {}", f.lang.label(), f.lines.len())),
                     (_, Some(f)) => Some(format!("{} file{}", f.files, if f.files == 1 { "" } else { "s" })),
                     _ => None,
@@ -1851,7 +1884,8 @@ impl App {
         // A click above may have changed the level, and then the index is stale.
         let hover = hover.filter(|&i| i < self.scene.nodes.len());
         let left = match hover.map(|i| &self.scene.nodes[i]) {
-            _ if self.open.is_some() => "⌘F find   ⌘L line   ⌘F12 structure   ⌘B declaration   Alt F7 usages   F2 next error   Shift Shift files   ⌘ Shift F all files".into(),
+            _ if self.focus.is_some() => "Esc close   ⌘F find   ⌘L line   ⌘F12 structure   ⌘B declaration   Alt F7 usages   F2 next error".into(),
+            _ if self.open.is_some() => "⌘⇧F12 focus   ⌘F find   ⌘L line   ⌘F12 structure   ⌘B declaration   Alt F7 usages   F2 next error   Shift Shift files   ⌘ Shift F all files".into(),
             Some(n) if n.folder.is_some() => match n.problems.first() {
                 Some(q) => format!("{}   {}", n.path(), q.msg),
                 None => format!("{}   double-click to enter", n.path()),
@@ -1886,9 +1920,9 @@ impl App {
     }
 
     fn panel(&mut self, ui: &mut egui::Ui, view: Rect, p: &Palette, now: f64) {
-        let Some(i) = self.selected else { return };
+        let Some(i) = self.selected.filter(|_| self.focus.is_none()) else { return };
         let n = &self.scene.nodes[i];
-        let (mut go, mut add): (Option<String>, bool) = (None, false);
+        let (mut go, mut add, mut focus): (Option<String>, bool, bool) = (None, false, false);
         let listener = self.listener();
         let area = Rect::from_min_max(pos2(view.right() - PANEL - MARGIN, view.top() + HEADER + 8.0), pos2(view.right() - MARGIN, view.bottom() - FOOTER - 8.0));
         let link = |ui: &mut egui::Ui, text: &str, to: &str, color: Color32, go: &mut Option<String>| {
@@ -1935,6 +1969,11 @@ impl App {
                         ui.add_space(8.0);
                         link(ui, "Enter", &n.id, p.fg, &mut go);
                     }
+                    if n.facts.is_some() {
+                        ui.add_space(8.0);
+                        let text = egui::RichText::new("Focus").font(mono(11.0)).color(p.fg);
+                        focus = ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Fill the window with this file (⌘⇧F12). Esc closes it.").clicked();
+                    }
                     if let Some(who) = &listener {
                         ui.add_space(8.0);
                         let text = egui::RichText::new(format!("Add to {who}")).font(mono(11.0)).color(p.fg);
@@ -1978,6 +2017,9 @@ impl App {
         });
         if add {
             self.mention(i);
+        }
+        if focus {
+            self.toggle_focus(view);
         }
         match go {
             Some(dir) if dir.ends_with('/') => self.goto(dir.trim_end_matches('/'), view, now),
@@ -2070,6 +2112,7 @@ impl eframe::App for App {
             if self.fitted && self.size != Vec2::ZERO && self.baking.is_none() && self.open.is_none() {
                 (self.cam, self.fly) = (self.fit(view), None);
             }
+            self.refocus(view);
             self.size = view.size();
         }
 
@@ -2098,6 +2141,10 @@ impl eframe::App for App {
         let whole_clip = ui.clip_rect();
         ui.set_clip_rect(view);
 
+        // Whatever closed the file ended focus too.
+        if self.open.is_none() {
+            self.focus = None;
+        }
         for i in 0..self.scene.nodes.len() {
             self.scene.nodes[i].target = if self.open == Some(i) { self.reading(i, view) } else { self.scene.nodes[i].home };
         }
@@ -2144,6 +2191,8 @@ impl eframe::App for App {
             ui.painter().rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, p.fg), StrokeKind::Inside);
         }
         busy |= self.show_wishes(ui, view, &p, (now, dt));
+        busy |= self.minimap(ui, view, &p, dt);
+        self.focus_ui(ui, view, &p);
         self.chrome(ui, view, hover, &p, now);
         self.panel(ui, view, &p, now);
         self.search_ui(ui, view, &p, now);
@@ -2966,6 +3015,146 @@ exec cat"#;
     }
 
     /// A folder that a level both uses and is used by stands next to it once, by what it does most.
+    /// One file fills the window, scrolls as code, and Esc or Close takes it back to how it was.
+    #[test]
+    fn focus() {
+        use egui::Modifiers as M;
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-focus-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("long.js"), format!("import {{ b }} from './b.js';\n{}export const a = b;\n", "// a line of the long file\n".repeat(200))).unwrap();
+        for c in ["b", "c", "d"] {
+            std::fs::write(dir.join(format!("{c}.js")), format!("export const {c} = 1;\n")).unwrap();
+        }
+        let mut h = window(&dir);
+        until(&mut h, "bake", |a| a.scene.get("long.js").is_some());
+        h.run_steps(150);
+        let view = Rect::from_min_size(Pos2::ZERO, SIZE);
+        let long = h.state().scene.nodes.iter().position(|n| n.id == "long.js").unwrap();
+        let before = h.state().cam;
+
+        // From a selected file, with the key: it opens and fills the window.
+        h.state_mut().selected = Some(long);
+        h.run_steps(60);
+        let at = h.state().cam;
+        h.key_press_modifiers(M::COMMAND | M::SHIFT, Key::F12);
+        h.run_steps(90);
+        let a = h.state();
+        assert!(a.focus.is_some() && a.open == Some(long), "in focus");
+        let r = View { screen: view, cam: a.cam }.rect(a.scene.nodes[long].rect);
+        let room = canvas(view).shrink2(vec2(MARGIN, 14.0));
+        assert!((r.width() - room.width()).abs() < 2.0 && (r.height() - room.height()).abs() < 30.0, "{r:?} fills {room:?}");
+        assert!(!h.query_all_by_label("Close").collect::<Vec<_>>().is_empty(), "a way out");
+        shot(&mut h, "focus-0");
+
+        // Anywhere in it, a scroll reads on.
+        let span = h.state().cam.span;
+        h.event(egui::Event::PointerMoved(view.center()));
+        for _ in 0..10 {
+            roll(&h, -40.0);
+            h.step();
+        }
+        h.run_steps(10);
+        assert!(h.state().scene.nodes[long].scroll.y > 0.0, "the code scrolled");
+        assert_eq!(h.state().cam.span, span, "and the view stayed");
+        shot(&mut h, "focus-1-scrolled");
+
+        // Esc: back to the patch, as it was.
+        h.key_press(Key::Escape);
+        h.run_steps(90);
+        let a = h.state();
+        assert!(a.focus.is_none() && a.open.is_none(), "out of focus, and the file closed again");
+        assert!((a.cam.center - at.center).length() < 1.0 && (a.cam.span - at.span).abs() < 0.01, "{:?} back to {at:?}", a.cam);
+        let r = a.scene.nodes[long].rect;
+        assert_eq!(r, a.scene.nodes[long].home, "the box is its own size again");
+
+        // From an open file, with the panel's link; Close leaves it open.
+        h.key_press(Key::Escape);
+        h.run_steps(60);
+        h.state_mut().selected = Some(long);
+        h.key_press(Key::Enter);
+        h.run_steps(90);
+        assert_eq!(h.state().open, Some(long));
+        h.get_by_label("Focus").click();
+        h.run_steps(90);
+        assert!(h.state().focus.is_some());
+        h.get_by_label("Close").click();
+        h.run_steps(90);
+        let a = h.state();
+        assert!(a.focus.is_none() && a.open == Some(long), "out of focus, still open");
+        // And Esc from there closes the file, back to the patch.
+        h.key_press(Key::Escape);
+        h.run_steps(90);
+        assert!(h.state().open.is_none());
+        let a = h.state();
+        assert!((a.cam.span - before.span).abs() / before.span < 0.2, "near where it started: {:?} {before:?}", a.cam);
+    }
+
+    /// The map in the corner comes when the view shows only part of the level, and moves the view.
+    #[test]
+    fn minimap() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-map-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        for i in 0..24 {
+            let uses = if i > 0 { format!("import {{ f{} }} from './f{}.js';\n", i / 2, i / 2) } else { String::new() };
+            std::fs::write(dir.join(format!("f{i}.js")), format!("{uses}export const f{i} = 1;\n")).unwrap();
+        }
+        let mut h = window(&dir);
+        until(&mut h, "bake", |a| !a.scene.nodes.is_empty());
+        h.run_steps(150);
+        let view = Rect::from_min_size(Pos2::ZERO, SIZE);
+        assert_eq!(h.state().mini, 0.0, "everything is in view");
+        shot(&mut h, "map-0-fitted");
+
+        // In close: the map comes.
+        h.event(egui::Event::PointerMoved(view.center()));
+        for _ in 0..40 {
+            roll(&h, 40.0);
+            h.step();
+        }
+        h.run_steps(60);
+        assert_eq!(h.state().mini, 1.0, "part of the level is out of view");
+        shot(&mut h, "map-1-zoomed");
+        let (map, _) = h.state().map_area(view).unwrap();
+        let span = h.state().cam.span;
+
+        // A click in one corner of the map takes the view there.
+        let corner = map.left_top() + vec2(10.0, 10.0);
+        h.event(egui::Event::PointerMoved(corner));
+        h.step();
+        h.event(egui::Event::PointerButton { pos: corner, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        h.event(egui::Event::PointerButton { pos: corner, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        h.run_steps(90);
+        let a = h.state();
+        let all = a.scene.nodes.iter().filter(|n| n.alive()).map(|n| n.rect).reduce(Rect::union).unwrap();
+        let seen = a.seen(view);
+        assert!(seen.contains(all.left_top() + vec2(40.0, 40.0)), "{seen:?} shows the top left of {all:?}");
+        assert_eq!(a.cam.span, span, "a click keeps the zoom");
+        shot(&mut h, "map-2-clicked");
+
+        // A drag pulls the view along, as far as the map's frame moved.
+        let was = h.state().cam.center;
+        let (from, by) = (map.center(), vec2(40.0, 20.0));
+        h.event(egui::Event::PointerMoved(from));
+        h.step();
+        h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        for k in 1..=8 {
+            h.event(egui::Event::PointerMoved(from + by * (k as f32 / 8.0)));
+            h.step();
+        }
+        h.event(egui::Event::PointerButton { pos: from + by, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        h.run_steps(5);
+        let moved = h.state().cam.center - was;
+        assert!(moved.x > 0.0 && moved.y > 0.0, "the view went with the drag: {moved:?}");
+        shot(&mut h, "map-3-dragged");
+
+        // Out again: it goes.
+        h.key_press(Key::F);
+        h.run_steps(90);
+        assert_eq!(h.state().mini, 0.0, "everything is in view again");
+    }
+
     #[test]
     fn one_folder_is_one_device() {
         let dir = std::env::temp_dir().join(format!("mentat-once-{}", std::process::id()));
@@ -3119,7 +3308,7 @@ exec cat"#;
         let keys = [
             (M::NONE, Key::Escape), (M::NONE, Key::Enter), (M::NONE, Key::U), (M::NONE, Key::F), (M::NONE, Key::C), (M::NONE, Key::A), (M::NONE, Key::L), (M::NONE, Key::ArrowDown),
             (M::NONE, Key::PageDown), (M::NONE, Key::F2), (M::SHIFT, Key::F2), (M::COMMAND, Key::F), (M::COMMAND, Key::G), (M::COMMAND, Key::B),
-            (M::COMMAND, Key::E), (M::COMMAND, Key::L), (M::COMMAND, Key::F12), (M::ALT, Key::F7), (M::COMMAND | M::SHIFT, Key::F),
+            (M::COMMAND, Key::E), (M::COMMAND, Key::L), (M::COMMAND, Key::F12), (M::COMMAND | M::SHIFT, Key::F12), (M::ALT, Key::F7), (M::COMMAND | M::SHIFT, Key::F),
             (M::COMMAND | M::SHIFT, Key::O), (M::COMMAND | M::ALT, Key::ArrowLeft), (M::COMMAND | M::ALT, Key::ArrowRight),
         ];
         let mut visited = BTreeSet::new();

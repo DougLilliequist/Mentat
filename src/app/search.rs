@@ -275,6 +275,9 @@ impl App {
             self.find_here(view);
         } else if key(cmd, Key::E) {
             self.ask(Ask::Recent);
+        } else if key(cmd | shift, Key::F12) {
+            // IntelliJ's "hide all tool windows": the editor fills the window.
+            self.toggle_focus(view);
         } else if key(cmd, Key::F12) {
             self.ask(Ask::Symbols);
         } else if key(cmd, Key::L) {

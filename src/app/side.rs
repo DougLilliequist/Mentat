@@ -136,6 +136,7 @@ pub struct Desk {
     cam: Option<Cam>,
     unfitted: bool,
     back: Option<Cam>,
+    focus: Option<super::focus::Before>,
     selected: Option<usize>,
     open: Option<usize>,
     pointed: BTreeSet<usize>,
@@ -162,6 +163,7 @@ impl App {
         swap(&mut self.scene, &mut d.scene);
         swap(&mut self.cams, &mut d.cams);
         swap(&mut self.back, &mut d.back);
+        swap(&mut self.focus, &mut d.focus);
         swap(&mut self.selected, &mut d.selected);
         swap(&mut self.open, &mut d.open);
         swap(&mut self.pointed, &mut d.pointed);

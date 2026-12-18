@@ -230,9 +230,10 @@ fn spaced(x: f32) -> f32 { return x * x * (3.0 - 2.0 * x); }
     o.pos = to_clip(p + n * o.side);
     if (more.x < 0.0) {
         // Long enough to fill the corner it shares with the next piece.
-        // On a line between pixels: two points are a whole number of them.
-        let p0 = select(a, round((a + u.half) * u.ppp) / u.ppp - u.half, u.crisp > 0.5);
-        let p1 = select(b, round((b + u.half) * u.ppp) / u.ppp - u.half, u.crisp > 0.5);
+        // Whole pixels wide: an even number of them from a line between pixels, an odd number from the middle of one.
+        let odd = 0.5 * f32(u32(round(shape.z * u.ppp)) % 2u);
+        let p0 = select(a, (round((a + u.half) * u.ppp - odd) + odd) / u.ppp - u.half, u.crisp > 0.5);
+        let p1 = select(b, (round((b + u.half) * u.ppp - odd) + odd) / u.ppp - u.half, u.crisp > 0.5);
         let long = distance(p0, p1);
         let dir = (p1 - p0) / max(long, 1e-4);
         let at = mix(-shape.z * 0.5, long + shape.z * 0.5, f32(k) / f32(SEGMENTS));
