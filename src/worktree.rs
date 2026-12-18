@@ -28,6 +28,24 @@ impl Worktree {
         let cut = name.strip_prefix(base.as_ref()).map(|r| r.trim_start_matches(['-', '_', '.'])).filter(|r| !r.is_empty());
         cut.map_or(name.clone(), str::to_string)
     }
+
+    pub fn branch_name(&self) -> &str {
+        self.branch.as_deref().unwrap_or("detached")
+    }
+
+    /// Its branch and where it is.
+    pub fn tip(&self) -> String {
+        format!("{}\n{}", self.branch_name(), self.path.display())
+    }
+}
+
+/// The main worktree of `root`, when `root` is a worktree beside it: its `.git` is a file that points into
+/// `<main>/.git/worktrees/<name>`. Known at once, while the list is still being read.
+pub fn main_of(root: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(root.join(".git")).ok()?;
+    let dir = root.join(text.strip_prefix("gitdir:")?.trim());
+    let git = dir.parent().filter(|w| w.file_name().is_some_and(|n| n == "worktrees"))?.parent()?;
+    git.file_name().is_some_and(|n| n == ".git").then(|| git.parent()).flatten().map(Path::to_path_buf)
 }
 
 /// Every worktree of the repository `root` belongs to, the main one first. Empty when it isn't one, or git isn't there.
@@ -76,7 +94,7 @@ fn last_change(dir: &Path) -> Option<SystemTime> {
 }
 
 /// Reads the worktrees of `root` now, then again every few seconds, until the handle is dropped.
-/// `wake` is called only when what the header shows changes.
+/// `wake` is called only when what the lists show changes: the project menu, and the list beside the terminal.
 pub struct Watch {
     pub list: Arc<Mutex<Vec<Worktree>>>,
     stop: Arc<AtomicBool>,
@@ -179,6 +197,9 @@ mod tests {
         git(&main, &["worktree", "add", "-q", "-b", "side", "../proj-side"]);
         let side = base.join("proj-side");
         git(&side, &["mv", "src/deep/a.js", "src/a.js"]);
+        let canon = |p: &Path| p.canonicalize().unwrap();
+        assert_eq!(main_of(&side).map(|m| canon(&m)), Some(canon(&main)), "the sibling knows its main worktree");
+        assert_eq!(main_of(&main), None, "the main one is no sibling");
 
         let woke = Arc::new(AtomicBool::new(false));
         let w = woke.clone();

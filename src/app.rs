@@ -522,11 +522,10 @@ impl App {
             return;
         }
         self.level = level;
-        let side_tree = self.worktrees.as_ref().is_some_and(|w| w.list.lock().unwrap().iter().skip(1).any(|t| t.path == root));
-        if !side_tree {
-            self.projects.retain(|p| *p != root);
-            self.projects.insert(0, root.clone());
-        }
+        // A worktree is remembered as its project: the main one, whose menu lists them all.
+        let project = crate::worktree::main_of(&root).unwrap_or_else(|| root.clone());
+        self.projects.retain(|p| *p != project);
+        self.projects.insert(0, project);
         self.projects.truncate(12);
         #[cfg(not(test))]
         {
@@ -577,16 +576,7 @@ impl App {
             }
             self.rebuild(view, now, first);
             let news = if first { vec![] } else { changes(&before, &self.graph) };
-            // A planned file that arrived is done with the plan: from now on a change to it is an update like any other.
-            {
-                let mut s = self.shared.lock();
-                for c in &news {
-                    if let Change::Added(p) = c {
-                        s.plan.remove(p);
-                    }
-                }
-            }
-            self.mark_updates(&before);
+            self.mark_updates(&before, &news);
             let mut edited = vec![];
             for c in news {
                 let (verb, path) = match c {
@@ -599,9 +589,6 @@ impl App {
                 // Whichever device the file is in blinks, on any level.
                 if let Some(i) = self.scene.device_of(&path) {
                     self.scene.nodes[i].touched = now;
-                }
-                if verb != "removed" {
-                    self.updated(&path);
                 }
                 if verb == "new" {
                     self.new_file(&path);
@@ -631,26 +618,32 @@ impl App {
     }
 
     /// A file that exists and is in the plan with a note is being updated: it says so, as a ghost does, until it is written.
-    fn mark_updates(&self, before: &Graph) {
-        let mut s = self.shared.lock();
-        let there = |p: &String| before.nodes.contains_key(p) && self.whole.nodes.contains_key(p);
-        let planned: Vec<(String, String)> = s.plan.iter().filter(|(p, n)| !n.note.is_empty() && there(p)).map(|(p, n)| (p.clone(), n.note.clone())).collect();
-        s.marks.retain(|p, m| !m.updating || m.state != MarkState::Working || planned.iter().any(|(q, _)| q == p));
-        for (path, note) in planned {
-            // What the agent marked itself stays as it said.
-            if s.marks.get(&path).is_none_or(|m| m.updating) {
-                s.marks.insert(path, link::Mark { state: MarkState::Working, text: note, since: None, updating: true });
+    /// Then it is done, and out of the plan, or it would be marked again.
+    fn mark_updates(&self, before: &Graph, news: &[Change]) {
+        let mut guard = self.shared.lock();
+        let s = &mut *guard;
+        // A planned file that arrived is done with the plan: from now on a change to it is an update like any other.
+        for c in news {
+            if let Change::Added(p) = c {
+                s.plan.remove(p);
             }
         }
-    }
-
-    /// The update arrived: done, and out of the plan, or it would be marked again.
-    fn updated(&self, path: &str) {
-        let mut s = self.shared.lock();
-        if let Some(m) = s.marks.get_mut(path).filter(|m| m.updating && m.state == MarkState::Working) {
-            m.state = MarkState::Done;
-            m.since = None;
-            s.plan.remove(path);
+        let there = |p: &String| before.nodes.contains_key(p) && self.whole.nodes.contains_key(p);
+        let planned = |p: &String| s.plan.get(p).is_some_and(|n| !n.note.is_empty() && there(p));
+        s.marks.retain(|p, m| !m.is_updating() || planned(p));
+        for (path, n) in &s.plan {
+            // What the agent marked itself stays as it said.
+            if !n.note.is_empty() && there(path) && s.marks.get(path).is_none_or(|m| m.updating) {
+                s.marks.insert(path.clone(), link::Mark { state: MarkState::Working, text: n.note.clone(), since: None, updating: true });
+            }
+        }
+        for c in news {
+            let (Change::Added(p) | Change::Edited(p) | Change::Broke(p) | Change::Mended(p)) = c else { continue };
+            if let Some(m) = s.marks.get_mut(p).filter(|m| m.is_updating()) {
+                m.state = MarkState::Done;
+                m.since = None;
+                s.plan.remove(p);
+            }
         }
     }
 
@@ -1567,7 +1560,7 @@ impl App {
                 let size = (8.0 * z).clamp(10.0, 13.0);
                 let line = |(path, m): &(String, link::Mark)| {
                     let of = if n.folder.is_some() { format!("{}  ", file_name(path)) } else { String::new() };
-                    let state = if m.updating && m.state == MarkState::Working { "updating" } else { m.state.label() };
+                    let state = if m.is_updating() { "updating" } else { m.state.label() };
                     format!("{of}{state}  {}", m.text).trim_end().to_string()
                 };
                 let mut text = m.iter().take(3).map(line).collect::<Vec<_>>().join("\n");
@@ -1701,16 +1694,14 @@ impl App {
         let menu = ui.interact(r.expand(8.0), ui.id().with("project"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let mut go = None;
         let mut tree = None;
-        let trees = self.worktree_list();
         egui::Popup::menu(&menu).show(|ui| {
             // This project's worktrees first: one project in focus, and the places it is worked on.
+            let trees = self.worktree_list();
             if let Some(main) = trees.first().map(|w| w.path.clone()) {
                 for (k, w) in trees.iter().enumerate() {
                     let here = self.root.as_ref() == Some(&w.path);
-                    let name = if k == 0 { main.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { format!("  {}", w.short(&main)) };
-                    let label = format!("{name}{}", if w.fresh { "  ■" } else { "" });
-                    let tip = format!("{}\n{}", w.branch.as_deref().unwrap_or("detached"), w.path.display());
-                    if ui.add_enabled(!here, egui::Button::new(label)).on_hover_text(tip).clicked() {
+                    let label = format!("{}{}{}", if k > 0 { "  " } else { "" }, w.short(&main), if w.fresh { "  ■" } else { "" });
+                    if ui.add_enabled(!here, egui::Button::new(label)).on_hover_text(w.tip()).clicked() {
                         tree = Some(w.path.clone());
                     }
                 }
@@ -1813,7 +1804,7 @@ impl App {
         if self.arranged() && (roomy || right - 270.0 > x) {
             // Beside a terminal too: a level moved by hand has to have a way back.
             let res = link(ui, pos2(right - if roomy { 328.0 } else { 172.0 }, mid), Align2::RIGHT_CENTER, "Reset layout", false);
-            let others = self.arranged_levels() - 1;
+            let others = self.hand.levels.len() - 1;
             let tip = match others {
                 0 => "This level back to the layout (R). ⌘Z undoes it.".to_string(),
                 n => format!("This level back to the layout (R). Shift-click: also the {n} other level{} moved by hand. ⌘Z undoes it.", if n == 1 { "" } else { "s" }),
@@ -1878,7 +1869,7 @@ impl App {
         let here = self.scene.nodes.iter().filter(|n| n.alive()).count();
         let live = if self.server.is_some() { "live" } else { "live, no agent link" };
         // Whose work this is.
-        let agent = self.side.agent.as_ref().and_then(|a| Some(format!("{}   ", a.name.as_ref()?))).unwrap_or_default();
+        let agent = self.side.agent().map(|a| format!("{a}   ")).unwrap_or_default();
         if self.root.is_some() && self.baking.is_none() {
             paint.text(pos2(right, y), Align2::RIGHT_CENTER, format!("{agent}{here} on this level   {files} files   {live}"), mono(11.0), p.mute);
         }
@@ -2009,7 +2000,7 @@ impl App {
             return;
         }
         let empty = self.root.is_some();
-        let waiting = self.side.agent.as_ref().filter(|_| !empty).and_then(|a| a.name.clone());
+        let waiting = self.side.agent().filter(|_| !empty).map(String::from);
         let big = if empty { "No code here" } else if waiting.is_some() { "No project yet" } else { "Link a project" };
         let g = paint.layout_no_wrap(big.into(), medium(56.0), p.fg);
         let r = Rect::from_min_size(at, g.size());
@@ -2779,7 +2770,7 @@ exec cat"#;
         until(&mut h, "bake", |a| !a.scene.nodes.is_empty());
         until(&mut h, "the list", |a| a.worktrees.as_ref().is_some_and(|w| w.list.lock().unwrap().len() == 2));
         h.state_mut().toggle_side();
-        until(&mut h, "a terminal", |a| a.side.term.is_some());
+        until(&mut h, "a terminal", |a| a.side.front.term.is_some());
         h.run_steps(5);
         h.get_by_label("side").click();
         until(&mut h, "the other worktree", |a| a.root.as_deref() == Some(side.as_path()) && a.baking.is_none() && !a.scene.nodes.is_empty());
@@ -2787,14 +2778,19 @@ exec cat"#;
         assert!(h.state().graph.nodes.contains_key("b.js") && !h.state().graph.nodes.contains_key("lib/b.js"), "the moved file is where it went");
         h.run_steps(5);
         shot(&mut h, "worktrees");
-        until(&mut h, "its own terminal", |a| a.side.term.is_some());
+        until(&mut h, "its own terminal", |a| a.side.front.term.is_some());
         // And back, to the terminal that was there.
         h.get_by_label("proj").click();
         until(&mut h, "back", |a| a.root.as_deref() == Some(main.as_path()));
         h.run_steps(5);
-        assert!(h.state().side.term.is_some(), "the first terminal again");
-        assert_eq!(h.state().projects.iter().filter(|p| p.starts_with(&base)).count(), 1, "a worktree is no project of its own");
+        assert!(h.state().side.front.term.is_some(), "the first terminal again");
+        let ours = |h: &Harness<'_, App>| h.state().projects.iter().filter(|p| p.starts_with(&base)).cloned().collect::<Vec<_>>();
+        assert_eq!(ours(&h), std::slice::from_ref(&main), "a worktree is no project of its own");
         h.state_mut().toggle_side();
+        drop(h);
+        // Opened by itself, a worktree is remembered as its project.
+        let h = window(&side);
+        assert_eq!(ours(&h), std::slice::from_ref(&main), "opened by itself, a worktree is remembered as its project");
         drop(h);
         std::fs::remove_dir_all(base).unwrap();
     }

@@ -17,10 +17,18 @@ pub struct Hand {
     pub levels: BTreeMap<String, Spots>,
     /// What each level was before a change, or `None` when nobody had touched it.
     /// One step is the places of one or more levels before a change: a reset of every level is undone at once.
-    pub(super) undo: Vec<Vec<(String, Option<Spots>)>>,
+    undo: Vec<Vec<(String, Option<Spots>)>>,
 }
 
 impl Hand {
+    /// One step to undo; the oldest go past 50.
+    fn remember(&mut self, step: Vec<(String, Option<Spots>)>) {
+        self.undo.push(step);
+        if self.undo.len() > 50 {
+            self.undo.remove(0);
+        }
+    }
+
     fn file(root: &Path) -> PathBuf {
         home().join(format!("arranged-{}.json", link::id(root)))
     }
@@ -152,10 +160,7 @@ impl App {
     }
 
     fn before_change(&mut self) {
-        self.hand.undo.push(vec![(self.level.clone(), self.hand.levels.get(&self.level).cloned())]);
-        if self.hand.undo.len() > 50 {
-            self.hand.undo.remove(0);
-        }
+        self.hand.remember(vec![(self.level.clone(), self.hand.levels.get(&self.level).cloned())]);
     }
 
     /// From the first move on the whole level stays as it is, or the rest would shuffle with every new file.
@@ -217,16 +222,8 @@ impl App {
         if all.is_empty() {
             return;
         }
-        self.hand.undo.push(all);
-        if self.hand.undo.len() > 50 {
-            self.hand.undo.remove(0);
-        }
+        self.hand.remember(all);
         self.set_places(self.level.clone(), None, view, now);
-    }
-
-    /// Levels arranged by hand, in this project.
-    pub(super) fn arranged_levels(&self) -> usize {
-        self.hand.levels.len()
     }
 
     pub(super) fn undo_move(&mut self, view: Rect, now: f64) {

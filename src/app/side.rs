@@ -13,21 +13,13 @@ const KEPT: usize = 5;
 const LIST: f32 = 150.0;
 const ROW: f32 = 34.0;
 
-/// What runs in front in a terminal, if it is an agent.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Agent {
-    /// The folder its terminal started in, which is also how its prompt is told apart from another's.
-    pub pane: String,
-    /// "claude", "codex". A shell, an editor or anything else is none.
-    pub name: Option<String>,
-    pub dir: Option<PathBuf>,
-}
-
 /// A terminal that started, or the reason it didn't.
 #[derive(Default)]
-struct Pane {
-    term: Option<Term>,
+pub struct Pane {
+    pub term: Option<Term>,
     failed: Option<String>,
+    /// What runs in front in it, if it is an agent: "claude", "codex". A shell, an editor or anything else is none.
+    agent: Option<String>,
 }
 
 #[derive(Default)]
@@ -37,16 +29,13 @@ pub struct Side {
     width: f32,
     /// What to run instead of a shell.
     command: Option<String>,
-    /// The terminal in front, and the folder it belongs to.
-    pub term: Option<Term>,
-    failed: Option<String>,
-    of: Option<PathBuf>,
+    /// The terminal in front, and the folder it belongs to, which also tells its prompt apart from another's.
+    pub front: Pane,
+    pub(super) of: Option<PathBuf>,
     /// The others, still running.
     kept: HashMap<PathBuf, Pane>,
-    pub agent: Option<Agent>,
-    /// When the program in front was last asked for; what runs in the kept ones, by folder.
+    /// When the programs were last asked for.
     looked: Option<std::time::Instant>,
-    names: HashMap<PathBuf, String>,
     was_focused: bool,
     resizing: bool,
     /// Tests have no agent to start: the program in front is called this.
@@ -60,14 +49,24 @@ impl Side {
         Side { on: command.is_some() || s["terminal"] == true, focused: command.is_some(), width: s["terminal_width"].as_f64().unwrap_or(640.0) as f32, command, ..Default::default() }
     }
 
+    /// The agent in front, if one is.
+    pub fn agent(&self) -> Option<&str> {
+        self.front.agent.as_deref()
+    }
+
+    /// The terminal in front, while it runs.
+    pub fn running(&self) -> Option<&Term> {
+        self.front.term.as_ref().filter(|t| !t.over)
+    }
+
     #[cfg(test)]
     pub fn screen(&self) -> String {
-        self.term.as_ref().map(Term::text).unwrap_or_default()
+        self.front.term.as_ref().map(Term::text).unwrap_or_default()
     }
 
     #[cfg(test)]
     pub fn ended(&self) -> bool {
-        self.term.as_ref().is_some_and(|t| t.over)
+        self.front.term.as_ref().is_some_and(|t| t.over)
     }
 
     /// The program to run.
@@ -86,28 +85,33 @@ impl Side {
         if self.of.as_ref() == dir {
             return;
         }
-        if let Some(of) = self.of.take() {
-            self.term.iter().for_each(|t| t.hide(true));
-            self.kept.insert(of, Pane { term: self.term.take(), failed: self.failed.take() });
-        }
         let pane = dir.and_then(|d| self.kept.remove(d)).unwrap_or_default();
         pane.term.iter().for_each(|t| t.hide(false));
-        (self.term, self.failed, self.of) = (pane.term, pane.failed, dir.cloned());
-        (self.agent, self.looked) = (None, None);
+        let was = std::mem::replace(&mut self.front, pane);
+        if let Some(of) = std::mem::replace(&mut self.of, dir.cloned()) {
+            was.term.iter().for_each(|t| t.hide(true));
+            self.kept.insert(of, was);
+        }
+        self.looked = None;
     }
 
-    /// Who is in front, asked at most twice a second, and only while frames are drawn anyway.
-    fn look(&mut self) {
+    /// Who is in front, here and in the worktrees `near`: asked at most twice a second, and only while frames are drawn anyway.
+    fn look(&mut self, near: &[Worktree]) {
         if self.looked.is_some_and(|t| t.elapsed().as_secs_f32() < 0.5) {
             return;
         }
         self.looked = Some(std::time::Instant::now());
-        let agent = |t: &Term| t.foreground().filter(|n| AGENTS.contains(&n.as_str()));
-        let name = self.term.as_ref().filter(|t| !t.over).and_then(agent);
+        let agent = |p: &Pane| p.term.as_ref().filter(|t| !t.over).and_then(Term::foreground).filter(|n| AGENTS.contains(&n.as_str()));
+        self.front.agent = agent(&self.front);
         #[cfg(test)]
-        let name = name.or(self.pretend.clone());
-        self.agent = self.of.as_ref().map(|d| Agent { pane: d.to_string_lossy().into_owned(), name, dir: Some(d.clone()) });
-        self.names = self.kept.iter().filter_map(|(d, p)| Some((d.clone(), p.term.as_ref().filter(|t| !t.over).and_then(agent)?))).collect();
+        if self.front.agent.is_none() {
+            self.front.agent = self.pretend.clone();
+        }
+        for w in near {
+            if let Some(p) = self.kept.get_mut(&w.path) {
+                p.agent = agent(p);
+            }
+        }
     }
 }
 
@@ -206,7 +210,7 @@ impl App {
         // Closed, the terminals go on running: an agent may be at work in one.
         self.side.on = !self.side.on;
         self.side.focused = self.side.on;
-        if let Some(t) = &self.side.term {
+        if let Some(t) = &self.side.front.term {
             t.hide(!self.side.on);
         }
         save_setting(|s| s["terminal"] = json!(self.side.on));
@@ -243,11 +247,10 @@ impl App {
         }
         // Files dropped on the terminal are written into it, as any terminal does; elsewhere a folder opens as a project.
         let over = ctx.input(|i| i.pointer.hover_pos()).map_or(self.side.focused, |p| rect.contains(p));
-        if over && let Some(t) = self.side.term.as_ref().filter(|t| !t.over) {
+        if over && let Some(t) = self.side.running() {
             let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-            let paths: Vec<String> = dropped.iter().map(|f| crate::term::escaped(&f.path().to_string_lossy())).collect();
-            if !paths.is_empty() {
-                t.insert(&(paths.join(" ") + " "));
+            if !dropped.is_empty() {
+                t.insert(&crate::term::dropped(dropped.iter().map(|f| f.path())));
                 self.side.focused = true;
             }
         }
@@ -277,9 +280,9 @@ impl App {
                 });
             });
             let again = keys.iter().any(|e| matches!(e, Event::Key { key: Key::Enter, pressed: true, .. }));
-            match &mut self.side.term {
+            match &mut self.side.front.term {
                 Some(t) if !t.over => t.keys(keys, &ctx),
-                _ if again => (self.side.term, self.side.failed) = (None, None),
+                _ if again => self.side.front = Pane::default(),
                 _ => {}
             }
         } else if ctx.memory(|m| m.has_focus(id)) {
@@ -297,15 +300,19 @@ impl App {
         let look = Look { bg: p.bg, fg: p.fg, mute: p.mute, dark: self.shade };
         let root = self.root.clone();
         self.side.bring(root.as_ref());
-        if self.side.term.is_none() && self.side.failed.is_none() {
+        if self.side.front.term.is_none() && self.side.front.failed.is_none() {
             match Term::start(self.side.program(), root.clone(), &ctx) {
-                Ok(t) => self.side.term = Some(t),
-                Err(e) => self.side.failed = Some(e.to_string()),
+                Ok(t) => self.side.front.term = Some(t),
+                Err(e) => self.side.front.failed = Some(e.to_string()),
             }
         }
-        self.side.look();
-        let trees = self.worktree_list();
-        let listed = trees.len() > 1 && rect.width() >= LIST + 260.0;
+        let trees = if rect.width() >= LIST + 260.0 { self.worktree_list() } else { vec![] };
+        let listed = trees.len() > 1;
+        self.side.look(&trees);
+        // The ones out of sight too: what they asked for is answered, and an ended one is seen to have ended.
+        for t in self.side.kept.values_mut().filter_map(|p| p.term.as_mut()) {
+            t.step(&ctx, &look);
+        }
         let at = if listed { Rect::from_min_max(pos2(rect.left() + LIST, rect.top()), rect.max) } else { rect };
 
         // Holds the keyboard focus.
@@ -313,7 +320,7 @@ impl App {
         let hovered = ui.rect_contains_pointer(at) && !self.side.resizing;
         let paint = ui.painter().with_clip_rect(rect);
         paint.rect_filled(rect, CornerRadius::ZERO, p.bg);
-        if let Some(t) = &mut self.side.term {
+        if let Some(t) = &mut self.side.front.term {
             t.step(&ctx, &look);
             t.mouse(ui, at, hovered);
             if self.side.focused != self.side.was_focused {
@@ -322,7 +329,7 @@ impl App {
             }
             t.draw(ui, at, &mono(13.0), &look, self.side.focused && !t.over);
         }
-        let note = match (&self.side.failed, &self.side.term) {
+        let note = match (&self.side.front.failed, &self.side.front.term) {
             (Some(e), _) => Some(format!("It didn't start: {e}. Enter tries again.")),
             (_, Some(t)) if t.over => Some("It ended. Enter starts it again.".into()),
             _ => None,
@@ -351,19 +358,16 @@ impl App {
             }
             let here = self.root.as_ref() == Some(&w.path);
             let res = ui.interact(r, ui.id().with(("tree", k)), Sense::click());
-            let name = if k == 0 { main.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { w.short(&main) };
+            let name = w.short(&main);
             res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, &name));
             let (ink, faint) = if here { (p.bg, mix(p.bg, p.fg, 0.45)) } else if res.hovered() { (p.fg, p.mute) } else { (mix(p.mute, p.fg, 0.5), p.mute) };
             if here {
                 paint.rect_filled(r, CornerRadius::ZERO, p.fg);
             }
-            let agent = if here { self.side.agent.as_ref().and_then(|a| a.name.clone()) } else { self.side.names.get(&w.path).cloned() };
-            let running = here || self.side.kept.get(&w.path).is_some_and(|p| p.term.as_ref().is_some_and(|t| !t.over));
-            let below = match (&agent, &w.branch) {
-                (Some(a), _) => a.clone(),
-                (None, Some(b)) => b.clone(),
-                (None, None) => "detached".into(),
-            };
+            let pane = if here { Some(&self.side.front) } else { self.side.kept.get(&w.path) };
+            let agent = pane.and_then(|p| p.agent.as_deref());
+            let running = here || pane.is_some_and(|p| p.term.as_ref().is_some_and(|t| !t.over));
+            let below = agent.unwrap_or(w.branch_name());
             let x = r.left() + 14.0;
             paint.text(pos2(x, r.top() + 10.0), Align2::LEFT_CENTER, name, medium(12.0), ink);
             paint.text(pos2(x, r.top() + 24.0), Align2::LEFT_CENTER, below, mono(10.0), if agent.is_some() { ink } else { faint });
@@ -374,8 +378,7 @@ impl App {
             } else if running && !here {
                 paint.rect_stroke(mark, CornerRadius::ZERO, Stroke::new(1.0, faint), egui::StrokeKind::Inside);
             }
-            let tip = format!("{}\n{}", w.branch.as_deref().unwrap_or("detached"), w.path.display());
-            if res.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() && !here {
+            if res.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_ui(|ui| _ = ui.label(w.tip())).clicked() && !here {
                 go = Some(w.path.clone());
             }
         }
@@ -398,8 +401,8 @@ impl App {
 
     /// Who hears about a device when it's put in context, if the terminal is there to take it.
     pub(super) fn listener(&self) -> Option<String> {
-        self.side.term.as_ref().filter(|t| !t.over)?;
-        Some(self.side.agent.as_ref().and_then(|a| a.name.clone()).unwrap_or("terminal".into()))
+        self.side.running()?;
+        Some(self.side.agent().unwrap_or("terminal").into())
     }
 
     /// Writes a file or folder into the prompt, and leaves it to the person to say what about it.
@@ -409,21 +412,20 @@ impl App {
         }
         let Some(root) = &self.root else { return };
         let n = &self.scene.nodes[i];
-        let agent = self.side.agent.as_ref();
         let file = root.join(n.path());
         // As the agent would write it itself.
-        let path = agent.and_then(|a| file.strip_prefix(a.dir.as_ref()?).ok()).unwrap_or(&file).to_string_lossy().into_owned();
+        let path = self.side.of.as_ref().and_then(|d| file.strip_prefix(d).ok()).unwrap_or(&file).to_string_lossy().into_owned();
         let path = if n.folder.is_some() { format!("{path}/") } else { path };
         let line = self.search.caret.filter(|_| self.open == Some(i)).map(|c| format!("#L{}", c.line + 1)).unwrap_or_default();
         let spaced = path.contains(|c: char| c.is_whitespace() || "'\"$`\\&;()*?!|<>".contains(c));
-        let text = match agent.and_then(|a| a.name.as_deref()) {
+        let text = match self.side.agent() {
             Some("claude") if spaced => format!("@\"{path}\"{line} "),
             Some("claude") => format!("@{path}{line} "),
             Some(_) => format!("{path}{} ", line.replace("#L", ":")),
             None if spaced => format!("'{}' ", path.replace('\'', "'\\''")),
             None => format!("{path} "),
         };
-        if let Some(t) = &self.side.term {
+        if let Some(t) = &self.side.front.term {
             t.insert(&text);
             self.side.focused = true;
         }

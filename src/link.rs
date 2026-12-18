@@ -46,6 +46,13 @@ pub struct Mark {
     pub updating: bool,
 }
 
+impl Mark {
+    /// A planned change to a file that exists, not yet written.
+    pub fn is_updating(&self) -> bool {
+        self.updating && self.state == MarkState::Working
+    }
+}
+
 /// A file the agent means to write, or wires it means to add to one that exists.
 #[derive(Clone, Debug, Default)]
 pub struct Planned {

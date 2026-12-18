@@ -37,7 +37,11 @@ impl EventListener for Ear {
                 return;
             }
             TermEvent::Wakeup => {}
-            e => _ = self.tx.send(e),
+            // Out of sight, a program doesn't write over what the person copied.
+            TermEvent::ClipboardStore(..) if self.hidden.load(std::sync::atomic::Ordering::Relaxed) => {}
+            // Only what `step` answers: the rest would pile up in a terminal out of sight.
+            e @ (TermEvent::ClipboardStore(..) | TermEvent::ColorRequest(..) | TermEvent::TextAreaSizeRequest(_) | TermEvent::ChildExit(_) | TermEvent::Exit) => _ = self.tx.send(e),
+            _ => {}
         }
         if self.hidden.load(std::sync::atomic::Ordering::Relaxed) {
             return;
@@ -486,11 +490,16 @@ pub fn files(text: &str) -> Option<String> {
             (p.is_absolute() && p.exists()).then_some(p)
         })
         .collect();
-    Some(paths?.iter().map(|p| escaped(&p.to_string_lossy())).collect::<Vec<_>>().join(" ") + " ")
+    Some(dropped(paths?.iter().map(|p| p.as_path())))
+}
+
+/// Files, as a terminal writes them when they are dropped on it: escaped, one space apart, and a space to go on after.
+pub fn dropped<'a>(paths: impl Iterator<Item = &'a std::path::Path>) -> String {
+    paths.map(|p| escaped(&p.to_string_lossy())).collect::<Vec<_>>().join(" ") + " "
 }
 
 /// One path, as a shell reads it back.
-pub fn escaped(path: &str) -> String {
+fn escaped(path: &str) -> String {
     path.chars().fold(String::new(), |mut s, c| {
         if c.is_whitespace() || "'\"\\$`&;()*?!|<>[]{}#~".contains(c) {
             s.push('\\');

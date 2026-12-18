@@ -51,8 +51,8 @@ by folder beyond that. A folder that does both stands there once, on the side wi
 - **Updating**: a file that exists, in the agent's plan with a note (or a component placed on it), gets a dashed outline and
   "updating" with that note, until the file is written. Then it says done, and fades.
 - **Cords** are 2 points wide at every zoom.
-- **Worktrees** of the project follow its name in the header, the ones changed in the last 10 minutes first, with a square.
-  An agent often works in a worktree of its own; a click opens it on the same folder.
+- **Worktrees** of the project come first in the project menu, and in a list beside the terminal. The ones changed in the last
+  10 minutes have a square. An agent often works in a worktree of its own; a click opens it on the same folder.
 - **Hollow devices** above and below a folder's own are files from elsewhere: above what it uses, below what uses it. They show
   their folder under the name.
 - **A quiet cord back up**: two folders that use each other. The cord against the flow is dimmer until you point at it, and is

@@ -38,7 +38,7 @@ struct Wish {
 enum Stage {
     Writing,
     /// In the prompt, and Enter follows once it shows up there.
-    Sending { since: f64, seen: usize, pane: String },
+    Sending { since: f64, seen: usize, pane: Option<PathBuf> },
     /// Somebody's, or anybody's. With the files there were by then.
     Waiting { who: Option<String>, had: Arc<Graph> },
     /// On the way to the device it belongs to.
@@ -107,8 +107,7 @@ impl App {
             s.wishes.push(link::Wish { id, text: text.clone(), dir: level.clone(), with: with.clone() });
         }
         // Words for an agent must never end up in a shell or an editor.
-        let agent = self.side.agent.as_ref().filter(|a| a.name.is_some());
-        let (Some(a), Some(t)) = (agent, self.side.term.as_ref().filter(|t| !t.over)) else {
+        let (Some(_), Some(t)) = (self.side.agent(), self.side.running()) else {
             w.note = "waits for an agent".into();
             w.stage = Stage::Waiting { who: None, had: self.whole.clone() };
             return;
@@ -122,7 +121,7 @@ impl App {
         let seen = t.count(&tag);
         t.insert(&say);
         w.note.clear();
-        w.stage = Stage::Sending { since: now, seen, pane: a.pane.clone() };
+        w.stage = Stage::Sending { since: now, seen, pane: self.side.of.clone() };
     }
 
     fn forget(&mut self, k: usize) {
@@ -134,13 +133,13 @@ impl App {
     fn hand_over(&mut self, now: f64) {
         for w in &mut self.wishes.list {
             let Stage::Sending { since, seen, pane } = &w.stage else { continue };
-            let (agent, tag) = (self.side.agent.as_ref(), w.tag());
-            let same = agent.is_some_and(|a| a.pane == *pane && a.name.is_some());
-            let term = self.side.term.as_ref().filter(|t| !t.over && same);
+            let (agent, tag) = (self.side.agent(), w.tag());
+            let same = agent.is_some() && self.side.of == *pane;
+            let term = self.side.running().filter(|_| same);
             if let Some(t) = term.filter(|t| t.count(&tag) > *seen) {
                 // It's in the prompt of the agent it was meant for, and nothing else is open there.
                 t.enter();
-                w.stage = Stage::Waiting { who: agent.and_then(|a| a.name.clone()), had: self.whole.clone() };
+                w.stage = Stage::Waiting { who: agent.map(String::from), had: self.whole.clone() };
             } else if term.is_none() || now - since > PATIENCE {
                 w.note = "It didn't arrive in the prompt. Look at the terminal".into();
                 w.stage = Stage::Writing;
@@ -213,7 +212,7 @@ impl App {
         }
         let v = View { screen: view, cam: self.cam };
         let paint = ui.painter().with_clip_rect(view);
-        let listener = self.side.agent.as_ref().and_then(|a| a.name.clone()).filter(|_| self.listener().is_some());
+        let listener = self.side.agent().map(String::from).filter(|_| self.listener().is_some());
         let (mut busy, mut send, mut drop) = (false, None, vec![]);
         for k in 0..self.wishes.list.len() {
             let w = &mut self.wishes.list[k];
@@ -437,7 +436,7 @@ mod tests {
 
         // An agent comes to the front. Now it goes out, once.
         h.state_mut().side.pretend = Some("claude".into());
-        until(&mut h, "the agent", |a| a.side.agent.as_ref().is_some_and(|a| a.name.is_some()));
+        until(&mut h, "the agent", |a| a.side.agent().is_some());
         let on = h.state().wishes.list[0].rect.center();
         let on = screen(&h, on);
         click(&mut h, on, egui::PointerButton::Primary);
