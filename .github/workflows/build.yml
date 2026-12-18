@@ -65,7 +65,8 @@ jobs:
           dir=mentat-${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}-${{ matrix.name }}
           mkdir "$dir"
           cp target/${{ matrix.target }}/release/mentat${{ matrix.exe }} README.md LICENSE "$dir"/
-          cp -r assets/licenses "$dir"/font-licenses
+          mkdir "$dir/font-licenses"
+          cp assets/licenses/*.txt "$dir/font-licenses/"
           if [ "${{ runner.os }}" = Windows ]; then 7z a "$dir.zip" "$dir" >/dev/null; echo "PACKAGE=$dir.zip" >> "$GITHUB_ENV"
           else tar czf "$dir.tar.gz" "$dir"; echo "PACKAGE=$dir.tar.gz" >> "$GITHUB_ENV"; fi
       - uses: actions/upload-artifact@v4
