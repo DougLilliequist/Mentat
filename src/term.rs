@@ -159,9 +159,15 @@ impl Term {
         if let Some((_, s)) = known.as_ref().filter(|k| k.0 == group) {
             return Some(s.clone());
         }
-        let s = args_of(group).and_then(|a| script(&a)).unwrap_or(name);
-        *known = Some((group, s.clone()));
-        Some(s)
+        // Kept only once the arguments name a script: read in the middle of an `exec`, they can still be empty or the
+        // runner alone, and a "node" kept then would stay for as long as the program runs.
+        match args_of(group).and_then(|a| script(&a)) {
+            Some(s) => {
+                *known = Some((group, s.clone()));
+                Some(s)
+            }
+            None => Some(name),
+        }
     }
 
     #[cfg(not(unix))]
