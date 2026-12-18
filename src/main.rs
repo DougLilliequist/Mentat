@@ -2,9 +2,11 @@
 
 mod app;
 mod calls;
+mod compiled;
 mod terrain;
 mod find;
 mod gpu;
+mod http;
 mod lang;
 mod layout;
 mod link;

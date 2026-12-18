@@ -105,13 +105,18 @@ impl Tree {
 
     /// The deepest level that has all of `files` in it.
     pub fn common(&self, files: &[String]) -> String {
-        let Some(first) = files.first() else { return self.settle("") };
-        let mut at = parent(first);
-        while !files.iter().all(|f| within(at, f)) {
-            at = parent(at);
-        }
-        self.settle(at)
+        self.settle(common_dir(files))
     }
+}
+
+/// The deepest folder that has all of `files` in it, "" for none.
+pub fn common_dir(files: &[String]) -> &str {
+    let Some(first) = files.first() else { return "" };
+    let mut at = parent(first);
+    while !files.iter().all(|f| within(at, f)) {
+        at = parent(at);
+    }
+    at
 }
 
 #[cfg(test)]

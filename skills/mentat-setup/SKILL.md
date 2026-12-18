@@ -88,14 +88,19 @@ The coding agent starts `mentat` by name, so PATH has to be right for the agent 
 
 Register it once for the user, not for one project: `mentat mcp` works on the folder the agent runs in.
 
-Claude Code:
+Register it with the agent you are, and with any other agent the user names. Each takes its own command:
 
-    claude mcp add --scope user mentat -- mentat mcp
+    claude mcp add --scope user mentat -- mentat mcp        # Claude Code
+    codex mcp add mentat -- mentat mcp                      # Codex
+    agy mcp add mentat mentat mcp                           # Antigravity (flags before the name)
+    opencode mcp add --global mentat -- mentat mcp          # OpenCode
+    gemini mcp add -s user mentat mentat mcp                # Gemini CLI
 
-If `claude mcp get mentat` shows an entry already, leave it. Other agents take the same command; for example Codex:
-`codex mcp add mentat -- mentat mcp`. For an agent with a JSON file of MCP servers, the entry is:
+First see if it is there (`claude mcp get mentat`, `codex mcp list`, `agy mcp list`, `opencode mcp list`, `gemini mcp list`); if so,
+leave it. Pi (0.99 on) reads `~/.pi/agent/mcp.json`, Cursor `~/.cursor/mcp.json`, and most other agents a file of the same shape. Add
+the entry next to the servers already there, never in place of them, then `/reload` in Pi:
 
-    "mentat": { "command": "mentat", "args": ["mcp"] }
+    { "mcpServers": { "mentat": { "command": "mentat", "args": ["mcp"] } } }
 
 ## 5. Check the server
 
@@ -114,7 +119,7 @@ Ask which project to open, if the user did not say. Then start the window in the
     mentat <project folder>          # macOS, Linux: nohup mentat <dir> >/dev/null 2>&1 &
     Start-Process mentat -ArgumentList "<dir>"    # Windows
 
-The first time, Mentat reads the whole project ("bakes" it). A large project takes some seconds. From then on the patch follows every
+The first time, Mentat reads the whole project (the window says "Thinking", then more mentat words). A large project takes some seconds. From then on the patch follows every
 change on disk. A folder inside a git repository opens the whole repository, on that folder.
 
 ## 7. Tell the user what they have
@@ -126,7 +131,7 @@ Keep it short:
 - The Terminal link (or ⌘J) opens a terminal next to the patch, in the project. Start the agent there (`claude`, `codex`). A project
   with git worktrees gets a list of them next to the terminal, each with its own terminal; a click opens one in the patch too.
 - The agent can now use the `mentat` tools: `overview` to start, `impact` before a change, `plan` to show new files before they exist.
-- On Windows the window and the agent cannot talk yet: `look`, `focus`, `mark`, `plan` and `component` have no effect there. The
-  analysis tools (`overview`, `inspect`, `impact`, `trace`) work.
+- On Windows the window and the agent talk over a port on 127.0.0.1 (from v0.2.1). Windows Firewall does not ask about it: it
+  listens on this machine only.
 
 To update later: run this skill again (step 2a or 2b replaces the binary). The MCP registration stays.

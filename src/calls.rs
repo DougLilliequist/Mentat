@@ -50,11 +50,14 @@ const COMMON: &[&str] = &[
 
 const FUNCTIONS: &[&str] = &["arrow_function", "function_expression", "function", "generator_function"];
 
+/// Stands for '/' inside one part of a device id, so the part reads as one name.
+pub const SLASH: char = '\u{2215}';
+
 pub fn extract(root: Node, src: &str, lang: Lang) -> Vec<Func> {
     let rust = match lang {
         Lang::Rust => true,
         Lang::Js | Lang::Ts | Lang::Tsx | Lang::Svelte => false,
-        Lang::Python | Lang::Shader => return vec![],
+        _ => return vec![],
     };
     let mut p = Pick { src, rust, funcs: vec![] };
     p.walk(root, None, None);
@@ -83,23 +86,21 @@ impl<'a> Pick<'a> {
 
     /// `owner` is the class or impl around `n`, and `cur` the function whose body it is in.
     fn walk(&mut self, n: Node, owner: Option<&str>, cur: Option<usize>) {
-        let mut owner = owner.map(String::from);
+        let found = if cur.is_none() { self.owner_of(n) } else { None };
+        let owner = found.as_deref().or(owner);
         let mut cur = cur;
-        if cur.is_none() {
-            if let Some(o) = self.owner_of(n) {
-                owner = Some(o);
-            }
-            if let Some(name) = self.defines(n) {
-                // A getter and its setter are two functions of one name.
-                let mut c = n.walk();
-                let access = n.children(&mut c).find(|c| matches!(c.kind(), "get" | "set")).map(|c| format!("{} ", c.kind())).unwrap_or_default();
-                let id = match &owner {
-                    Some(o) => format!("{o}{}{access}{name}", if self.rust { "::" } else { "." }),
-                    None => format!("{access}{name}"),
-                };
-                self.funcs.push(Func { id, name, owner: owner.clone(), first: n.start_position().row, last: n.end_position().row, calls: vec![] });
-                cur = Some(self.funcs.len() - 1);
-            }
+        if cur.is_none()
+            && let Some(name) = self.defines(n)
+        {
+            // A getter and its setter are two functions of one name.
+            let mut c = n.walk();
+            let access = n.children(&mut c).find(|c| matches!(c.kind(), "get" | "set")).map(|c| format!("{} ", c.kind())).unwrap_or_default();
+            let id = match owner {
+                Some(o) => format!("{o}{}{access}{name}", if self.rust { "::" } else { "." }),
+                None => format!("{access}{name}"),
+            };
+            self.funcs.push(Func { id, name, owner: owner.map(String::from), first: n.start_position().row, last: n.end_position().row, calls: vec![] });
+            cur = Some(self.funcs.len() - 1);
         }
         if let Some(k) = cur
             && let Some(c) = self.call(n)
@@ -112,7 +113,7 @@ impl<'a> Pick<'a> {
         }
         let mut c = n.walk();
         for child in n.named_children(&mut c) {
-            self.walk(child, owner.as_deref(), cur);
+            self.walk(child, owner, cur);
         }
     }
 
@@ -208,7 +209,7 @@ fn stem(p: &str) -> &str {
 /// A function's path, which is also its device's id.
 pub fn path(file: &str, f: &Func) -> String {
     // A slash would make it a folder.
-    format!("{file}/{}", f.id.replace('/', "\u{2215}"))
+    format!("{file}/{}", f.id.replace('/', &SLASH.to_string()))
 }
 
 /// Files that only pass on what others export, as `index.js` and `mod.rs` often do.
@@ -219,7 +220,7 @@ fn passes_on(g: &Graph, p: &str) -> bool {
 /// Import wires by the file at either end, made once for a level.
 struct Wires<'g> {
     into: HashMap<&'g str, Vec<(&'g str, &'g EdgeInfo)>>,
-    out_of: HashMap<&'g str, Vec<&'g str>>,
+    out_of: HashMap<&'g str, Vec<(&'g str, &'g EdgeInfo)>>,
 }
 
 impl<'g> Wires<'g> {
@@ -227,42 +228,36 @@ impl<'g> Wires<'g> {
         let mut w = Wires { into: HashMap::new(), out_of: HashMap::new() };
         for (k, e) in g.edges.iter().filter(|e| e.0.2 == Wire::Import) {
             w.into.entry(k.1.as_str()).or_default().push((k.0.as_str(), e));
-            w.out_of.entry(k.0.as_str()).or_default().push(k.1.as_str());
+            w.out_of.entry(k.0.as_str()).or_default().push((k.1.as_str(), e));
         }
         w
     }
 
     /// What `x` imports, through files that only pass it on, with the names on each wire.
     fn providers(&self, g: &Graph, x: &'g str) -> Vec<(&'g str, &'g EdgeInfo)> {
-        let (mut out, mut next, mut seen) = (vec![], vec![x], BTreeSet::new());
-        while let Some(at) = next.pop() {
-            for &(p, e) in self.into.get(at).into_iter().flatten() {
-                if seen.insert(p) && seen.len() < 200 {
-                    out.push((p, e));
-                    if passes_on(g, p) {
-                        next.push(p);
-                    }
-                }
-            }
-        }
-        out
+        reach(&self.into, g, x, 200)
     }
 
     /// The files that import `file`, through files that only pass it on.
     fn users(&self, g: &Graph, file: &'g str) -> Vec<&'g str> {
-        let (mut out, mut next, mut seen) = (vec![], vec![file], BTreeSet::new());
-        while let Some(at) = next.pop() {
-            for &u in self.out_of.get(at).into_iter().flatten() {
-                if seen.insert(u) && seen.len() < 400 {
-                    out.push(u);
-                    if passes_on(g, u) {
-                        next.push(u);
-                    }
+        reach(&self.out_of, g, file, 400).into_iter().map(|(u, _)| u).collect()
+    }
+}
+
+/// The files wired to `from` in `way`, and on through those that only pass things on; at most `cap` of them.
+fn reach<'g>(way: &HashMap<&'g str, Vec<(&'g str, &'g EdgeInfo)>>, g: &Graph, from: &'g str, cap: usize) -> Vec<(&'g str, &'g EdgeInfo)> {
+    let (mut out, mut next, mut seen) = (vec![], vec![from], BTreeSet::new());
+    while let Some(at) = next.pop() {
+        for &(f, e) in way.get(at).into_iter().flatten() {
+            if seen.insert(f) && seen.len() < cap {
+                out.push((f, e));
+                if passes_on(g, f) {
+                    next.push(f);
                 }
             }
         }
-        out
     }
+    out
 }
 
 /// The functions of `file`, those elsewhere that call them or that they call, and the calls between them.

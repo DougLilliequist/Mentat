@@ -384,7 +384,7 @@ impl Scene {
                         continue;
                     };
                     f.files += 1;
-                    let emits = !info.facts.emits.is_empty() || info.facts.posts;
+                    let emits = info.facts.emits_any();
                     f.tiles.push(match () {
                         _ if !info.problems.is_empty() => Tile::Broken,
                         _ if emits => Tile::Emitter,

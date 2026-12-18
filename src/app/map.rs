@@ -41,10 +41,7 @@ impl App {
         if self.map.is_some() || self.root.is_none() {
             return;
         }
-        match self.fitted || self.open.is_some() {
-            true => self.cams.remove(&self.level),
-            false => self.cams.insert(self.level.clone(), self.fly.unwrap_or(self.cam)),
-        };
+        self.keep_cam();
         self.leave_scene();
         let map = Map { land: lay(&self.graph), hover: None, picked: None };
         let here = map.land.rect_of(&self.level).unwrap_or(map.land.bounds);
@@ -88,11 +85,7 @@ impl App {
         if let Some(p) = pointer
             && (scroll.y != 0.0 || pinch != 1.0)
         {
-            let factor = pinch * (scroll.y * 0.004).exp();
-            let at = v.world(p);
-            self.cam.span = (self.cam.span / factor).clamp(1.0 / 8.0, self.fit(view).span * 1.6);
-            self.cam.center = at - (p - view.center()) * self.cam.span;
-            (self.fly, self.fitted) = (None, false);
+            self.zoom_at(p, pinch * (scroll.y * 0.004).exp(), view);
         }
         // At the edge of the window, as in an RTS. Not at an edge the terminal shares.
         let window = ctx.content_rect();
@@ -121,7 +114,6 @@ impl App {
                 }
                 Some(Spot::Building(i)) => {
                     let file = m.land.buildings[i].path.clone();
-                    self.goto(parent(&file), view, now);
                     self.reveal(&file, view, now);
                 }
                 None => {}
@@ -159,7 +151,7 @@ impl App {
         let Some(m) = &self.map else { return };
         let v = View { screen: view, cam: self.cam };
         let z = self.cam.zoom();
-        let seen = Rect::from_min_max(v.world(view.min), v.world(view.max));
+        let seen = self.seen(view);
         let mut frame = Frame::default();
         // Higher ground is lighter, a step for each folder deeper.
         for r in m.land.regions.iter().filter(|r| r.rect.intersects(seen)) {
@@ -172,9 +164,10 @@ impl App {
             _ => None,
         };
         // What the picked building imports, and what imports it.
-        let near: BTreeSet<&str> = picked
-            .map(|f| self.graph.edges.keys().filter(|k| k.2 == Wire::Import && (k.0 == f || k.1 == f)).map(|k| if k.0 == f { k.1.as_str() } else { k.0.as_str() }).collect())
+        let imports: Vec<(&str, &str)> = picked
+            .map(|f| self.graph.outgoing(f).chain(self.graph.incoming(f)).filter(|(k, _)| k.2 == Wire::Import).map(|(k, _)| (k.0.as_str(), k.1.as_str())).collect())
             .unwrap_or_default();
+        let near: BTreeSet<&str> = imports.iter().flat_map(|&(a, b)| [a, b]).collect();
         let lit = self.lit_files();
         for b in m.land.buildings.iter().filter(|b| b.rect.intersects(seen)) {
             let on = picked == Some(b.path.as_str());
@@ -188,28 +181,22 @@ impl App {
             let edge = if hovered == Some(b.path.as_str()) || on { p.fg } else if b.broken { p.bad } else { p.edge };
             frame.front.push(Box2::new(b.rect, 1.0, fill).stroke(1.0, edge));
         }
-        if let Some(f) = picked {
-            let at = |path: &str| m.land.rect_of(path).map(|r| r.center());
-            for k in self.graph.edges.keys().filter(|k| k.2 == Wire::Import && (k.0 == f || k.1 == f)) {
-                if let (Some(a), Some(b)) = (at(&k.0), at(&k.1)) {
-                    frame.wires.push(Wire2::new(a, b, [0.0, 1.0], 1.0, CordStyle::Solid, p.fg, p.fg).piece(a, b, 0.0));
-                }
-            }
+        let at = |path: &str| m.land.rect_of(path).map(|r| r.center());
+        for (a, b) in imports.iter().filter_map(|&(a, b)| at(a).zip(at(b))) {
+            frame.wires.push(Wire2::new(a, b, [0.0, 1.0], 1.0, CordStyle::Solid, p.fg, p.fg).piece(a, b, 0.0));
         }
         ui.painter().add(gpu::callback(view, frame, self.cam.center, z, ui.ctx().pixels_per_point(), self.motion.crisp()));
 
         // Names, where they fit.
         let paint = ui.painter();
         let crisp = self.motion.crisp();
-        let project = self.root.as_ref().and_then(|r| r.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let project = self.project_name();
         // Close in, a region's name sits in the band above what it holds. Far out that band is too thin, and
         // names go on plates in the middle, as on a map: the shallowest first, and none over another.
         let band = crate::terrain::TOP * z;
         let mut order: Vec<&crate::terrain::Region> = m.land.regions.iter().filter(|r| r.rect.intersects(seen)).collect();
         order.sort_by_key(|r| r.depth);
         let mut plates: Vec<Rect> = vec![];
-        // A region that holds others has its plate on its top edge, as a tab; one of files only, in its middle.
-        let holders: HashSet<&str> = m.land.regions.iter().filter(|r| r.depth > 0).map(|r| parent(&r.path)).collect();
         for r in order {
             let s = v.rect(r.rect);
             let name = if r.path.is_empty() { project.as_str() } else { file_name(&r.path) };
@@ -228,7 +215,8 @@ impl App {
             }
             let ink = Ink::line(paint, name, 12.0, medium, p.fg);
             let size = ink.size_now() + vec2(12.0, 6.0);
-            let plate = match holders.contains(r.path.as_str()) {
+            // A region that holds others has its plate on its top edge, as a tab; one of files only, in its middle.
+            let plate = match r.holds {
                 true => Rect::from_min_size(s.min + vec2(8.0, -size.y * 0.5), size),
                 false => Rect::from_center_size(s.center(), size),
             };
@@ -264,10 +252,11 @@ impl App {
     /// Files the filter at the top picks, or `None` for all of them.
     fn lit_files(&self) -> Option<BTreeSet<&str>> {
         let pick = |f: &dyn Fn(&crate::resolve::NodeInfo) -> bool| Some(self.graph.nodes.iter().filter(|n| f(n.1)).map(|n| n.0.as_str()).collect());
-        match self.filter {
+        match self.filter() {
             Filter::All => None,
-            Filter::Broken => pick(&|n| !n.problems.is_empty()),
-            Filter::Emitters => pick(&|n| !n.facts.emits.is_empty() || n.facts.posts || !n.facts.listens.is_empty()),
+            Filter::Errors => pick(&|n| !n.problems.is_empty()),
+            Filter::Emitters => pick(&|n| n.facts.emits_any() || !n.facts.listens.is_empty()),
+            Filter::Api => Some(super::events::ends(&self.graph, super::events::APIS)),
         }
     }
 }

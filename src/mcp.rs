@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 const GUIDE: &str = "\
 Mentat is a live node patch of this code base. The person you work with may have it open: every file is a device, \
-imports are cords, events are striped cords from emitter to listener, and broken files glow light red. It shows one folder at a time: a folder inside it is one device they can enter, and what the \
+imports are cords, events are striped cords from emitter to listener, and files with errors glow light red. It shows one folder at a time: a folder inside it is one device they can enter, and what the \
 folder uses from elsewhere stands around it. \
 The patch follows the disk by itself, so never report an edit to it.
 
@@ -167,6 +167,9 @@ impl Server {
         // Its own group, so the window outlives the agent session that opened it.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        // On Windows: a group of its own too, and no console of the agent's (DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP).
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0000_0008 | 0x0000_0200);
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(10) {
@@ -257,12 +260,18 @@ fn overview(root: &Path, g: &Graph) -> String {
         *events.entry(&k.0).or_default() += 1;
     }
     let emitters: Vec<String> = events.iter().map(|(p, n)| format!("{p}  heard by {n}")).collect();
+    // Outside services, and the files that call each: where payments, login and the rest are handled.
+    let services: Vec<String> =
+        g.services().iter().map(|(s, files)| format!("{}  {}", crate::http::service_line(s), files.iter().take(8).map(|f| f.0).collect::<Vec<_>>().join(", "))).collect();
+    let routes: Vec<String> = g.nodes.iter().flat_map(|(p, n)| n.facts.routes.iter().map(move |r| format!("{}  {p}:{}", r.label(), r.line))).collect();
     let broken: Vec<String> =
         g.nodes.iter().flat_map(|(p, n)| n.problems.iter().map(move |q| format!("{p}:{}  {}", q.line, q.msg))).collect();
-    section(&mut out, "Broken", &broken, 30);
+    section(&mut out, "Errors", &broken, 30);
     section(&mut out, "Folders", &folders, 20);
     section(&mut out, "Most used", &hubs, 12);
     section(&mut out, "Emitters", &emitters, 20);
+    section(&mut out, "Services", &services, 30);
+    section(&mut out, "Routes", &routes, 40);
     out
 }
 
@@ -274,13 +283,19 @@ fn inspect(g: &Graph, p: &str) -> String {
         edges.into_iter().filter(|(k, _)| k.2 == kind).map(|(k, e)| named(if incoming { &k.0 } else { &k.1 }, &e.names)).collect()
     };
     let problems: Vec<String> = n.problems.iter().map(|q| format!("line {}: {}", q.line, q.msg)).collect();
-    section(&mut out, "Broken", &problems, 20);
+    section(&mut out, "Errors", &problems, 20);
     section(&mut out, "Exports", &n.facts.exports, 40);
     section(&mut out, "Uses", &side(true, Wire::Import), 60);
     section(&mut out, "Used by", &side(false, Wire::Import), 60);
     section(&mut out, "Emits", &n.facts.emits.iter().cloned().collect::<Vec<_>>(), 40);
     section(&mut out, "Heard by", &side(false, Wire::Event), 60);
     section(&mut out, "Listens to", &side(true, Wire::Event), 60);
+    let routes: Vec<String> = n.facts.routes.iter().map(|r| format!("{}  line {}", r.label(), r.line)).collect();
+    section(&mut out, "Serves", &routes, 40);
+    section(&mut out, "Called by", &side(false, Wire::Api), 60);
+    section(&mut out, "Calls", &side(true, Wire::Api), 60);
+    let services: Vec<String> = n.facts.services.iter().map(|(s, how)| format!("{}  {}", crate::http::service_line(s), how.join(", "))).collect();
+    section(&mut out, "Services", &services, 30);
     out
 }
 
@@ -320,7 +335,11 @@ fn trace(g: &Graph, from: &str, to: &str) -> String {
                 let mut at = at;
                 while at != from {
                     let (prev, kind) = came[at];
-                    steps.push(if kind == Wire::Event { "  ~ is heard by" } else { "  → is used by" }.into());
+                    steps.push(match kind {
+                        Wire::Event => "  ~ is heard by",
+                        Wire::Api => "  ⇢ is called by",
+                        Wire::Import => "  → is used by",
+                    }.into());
                     steps.push(prev.into());
                     at = prev;
                 }
@@ -450,8 +469,8 @@ fn tools() -> Value {
         })
     };
     json!([
-        tool("overview", "The project at a glance: size, what is broken, the biggest folders, the most used files and the emitters.", json!({}), &[], true),
-        tool("inspect", "One file's relationships: exports, what it uses, what uses it and which symbols, events it emits and who listens, and what is broken in it.", json!({ "path": path("The file") }), &["path"], true),
+        tool("overview", "The project at a glance: size, the errors, the biggest folders, the most used files, the emitters, the outside services (payments, auth, AI, ...) with the files that call them, and the HTTP routes it serves.", json!({}), &[], true),
+        tool("inspect", "One file's relationships: exports, what it uses, what uses it and which symbols, events it emits and who listens, the HTTP routes it serves and who calls them, the routes and outside services it calls, and the errors in it.", json!({ "path": path("The file") }), &["path"], true),
         tool("impact", "Every file that depends on this one, directly or through others, including event listeners, by distance. Use before changing an export.", json!({ "path": path("The file") }), &["path"], true),
         tool("trace", "The shortest chain of imports and events between two files.", json!({ "from": path("One file"), "to": path("The other file") }), &["from", "to"], true),
         tool("look", "What the person sees in the window: the file they selected or are reading, the marks on the patch, and what the plan still lacks.", json!({}), &[], true),
@@ -492,7 +511,6 @@ mod tests {
 
     /// A whole session over the real socket, with a stand-in for the window.
     #[test]
-    #[cfg(unix)]
     fn session() {
         let dir = std::env::temp_dir().join(format!("mentat-mcp-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();

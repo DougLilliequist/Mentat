@@ -52,6 +52,8 @@ pub enum Cord {
     Dashed = 2,
     /// Light runs down it, from whoever provides to whoever uses.
     Flowing = 3,
+    /// A request over the web: fine dots, as on a network diagram.
+    Dotted = 4,
 }
 
 #[repr(C)]
@@ -249,7 +251,7 @@ fn spaced(x: f32) -> f32 { return x * x * (3.0 - 2.0 * x); }
 @fragment fn wire_fs(v: WireV) -> @location(0) vec4f {
     var width = v.params.z;
     var c = v.color;
-    if (v.params.w > 2.5) {
+    if (v.params.w > 2.5 && v.params.w < 3.5) {
         // Sharp in front, with a tail, so a still picture tells the direction too.
         let f = fract(v.along / PULSE);
         let tail = clamp((f - 1.0) * PULSE / 52.0 + 1.0, 0.0, 1.0);
@@ -258,8 +260,10 @@ fn spaced(x: f32) -> f32 { return x * x * (3.0 - 2.0 * x); }
         c = mix(v.color, vec4f(v.color2.rgb, 1.0), light);
         width += SWELL * light;
     } else if (v.params.w > 0.5) {
-        let edge = fwidth(v.along) / 10.0;
-        let f = fract(v.along / 10.0);
+        // Stripes and dashes every 10 points; a web request's dots every 4.
+        let period = select(10.0, 4.0, v.params.w > 3.5);
+        let edge = fwidth(v.along) / period;
+        let f = fract(v.along / period);
         c = mix(v.color, v.color2, smoothstep(0.5 - edge, 0.5 + edge, f));
     }
     return out_color(c * clamp((width * 0.5 - abs(v.side)) * u.ppp + 0.5, 0.0, 1.0));

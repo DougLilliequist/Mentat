@@ -8,10 +8,11 @@ mod funcs;
 mod hand;
 mod map;
 mod mini;
+mod welcome;
 mod wish;
 
 use crate::gpu::{self, Box2, Cord as CordStyle, Frame, Wire2};
-use events::EVENTS;
+use events::{APIS, EVENTS};
 use crate::lang::Tok;
 use crate::link::{self, Focus, MarkState, Server, Shared, home};
 use crate::lang::Lang;
@@ -244,6 +245,56 @@ impl Dots {
     }
 }
 
+/// How far a tab reacts around its text.
+const TAB_MARGIN: Vec2 = vec2(6.0, 8.0);
+
+/// A word that is a link or a tab, as in the header: grey, white while hovered or chosen, and underlined while chosen.
+#[allow(clippy::too_many_arguments)]
+fn tab(ui: &mut egui::Ui, paint: &Painter, p: &Palette, at: Pos2, align: Align2, text: &str, on: bool, id: egui::Id) -> egui::Response {
+    let g = paint.layout_no_wrap(text.into(), sans(13.0), Color32::PLACEHOLDER);
+    let r = align.anchor_size(at, g.size());
+    let res = ui.interact(r.expand2(TAB_MARGIN), id, Sense::click());
+    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, text));
+    paint.galley_with_override_text_color(r.min, g, if on || res.hovered() { p.fg } else { p.mute });
+    if on {
+        paint.hline(r.x_range(), r.bottom() + 2.0, Stroke::new(1.0, p.fg));
+    }
+    res.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// What the cover says while the first read goes on: one word, and after a while the next, like a mentat at work.
+const THOUGHTS: [&str; 10] = [
+    "Thinking",
+    "Computing",
+    "Weighing",
+    "Plans within plans",
+    "Tracing",
+    "Deducing",
+    "Feints within feints",
+    "Projecting",
+    "Considering",
+    "Calculating",
+];
+/// How long each word stays, and how long the dither takes to change it.
+const THOUGHT: f64 = 2.4;
+const SWAP: f64 = 0.36;
+
+/// The word `t` seconds into the first read, how much of it is dithered away (0 to 1), and the seconds until it
+/// changes again (0 while the dither moves). A short read only ever says the first word.
+fn thinking(t: f64) -> (&'static str, f32, f64) {
+    let i = (t / THOUGHT).floor().max(0.0);
+    let local = t - i * THOUGHT;
+    let half = SWAP / 2.0;
+    let word = THOUGHTS[i as usize % THOUGHTS.len()];
+    if i > 0.0 && local < half {
+        (word, (1.0 - local / half) as f32, 0.0)
+    } else if local > THOUGHT - half {
+        (word, ((local - (THOUGHT - half)) / half) as f32, 0.0)
+    } else {
+        (word, 0.0, THOUGHT - half - local)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Cam {
     center: Pos2,
@@ -282,7 +333,44 @@ impl View {
 enum Filter {
     All,
     Emitters,
-    Broken,
+    /// Routes, requests and outside services.
+    Api,
+    Errors,
+}
+
+impl Filter {
+    const ALL: [Filter; 4] = [Filter::All, Filter::Emitters, Filter::Api, Filter::Errors];
+
+    fn label(self) -> &'static str {
+        match self {
+            Filter::All => "All",
+            Filter::Emitters => "Emitters",
+            Filter::Api => "API",
+            Filter::Errors => "Errors",
+        }
+    }
+
+    /// The level apart it opens, if it opens one.
+    fn level(self) -> Option<&'static str> {
+        match self {
+            Filter::Emitters => Some(EVENTS),
+            Filter::Api => Some(APIS),
+            _ => None,
+        }
+    }
+
+    /// The one kind of cord its level shows.
+    fn wire(self) -> Option<Wire> {
+        match self {
+            Filter::Emitters => Some(Wire::Event),
+            Filter::Api => Some(Wire::Api),
+            _ => None,
+        }
+    }
+
+    fn of_level(level: &str) -> Option<Filter> {
+        Filter::ALL.into_iter().find(|f| f.level() == Some(level))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -304,6 +392,8 @@ pub struct App {
     /// A graph that came in while this project was out of sight.
     fresh: Option<Arc<Graph>>,
     baking: Option<(usize, usize)>,
+    /// When the cover first showed the words of the first read.
+    thinking_from: Option<f64>,
     /// Everything that was read, and the part of it on show.
     whole: Arc<Graph>,
     graph: Arc<Graph>,
@@ -373,6 +463,8 @@ pub struct App {
     calls: Option<funcs::Calls>,
     /// The whole project at once, above the top level. `level` stays the level it was opened from.
     map: Option<map::Map>,
+    /// The first screen, for someone new: the MCP server, the keys, a project.
+    welcome: Option<welcome::Welcome>,
 }
 
 /// What the person chose, kept between runs: `cords`, and `hidden` languages per project.
@@ -443,8 +535,9 @@ impl App {
         if let Some(rs) = &cc.wgpu_render_state {
             gpu::install(rs);
         }
-        let projects: Vec<PathBuf> =
-            std::fs::read_to_string(home().join("projects")).unwrap_or_default().lines().map(PathBuf::from).filter(|p| p.is_dir()).collect();
+        // Tests start as someone new: none of the projects of whoever runs them.
+        let list = if cfg!(test) { String::new() } else { std::fs::read_to_string(home().join("projects")).unwrap_or_default() };
+        let projects: Vec<PathBuf> = list.lines().map(PathBuf::from).filter(|p| p.is_dir()).collect();
         let mut app = App {
             shared: Shared::default(),
             server: None,
@@ -454,6 +547,7 @@ impl App {
             updates: None,
             fresh: None,
             baking: None,
+            thinking_from: None,
             whole: Arc::default(),
             graph: Arc::default(),
             hidden: BTreeSet::new(),
@@ -502,12 +596,18 @@ impl App {
             focus: None,
             calls: None,
             map: None,
+            welcome: None,
         };
         if terminal.is_some() {
             (app.side.on, app.side.focused) = (true, true);
         }
+        // Someone new: no project linked before, and the first screen not yet seen through.
+        let first = !cfg!(test) && app.projects.is_empty() && settings()["welcomed"] != true;
         if let Some(d) = dir.or_else(|| app.projects.first().cloned()) {
             app.link(&d, &cc.egui_ctx);
+        }
+        if first {
+            app.welcome = Some(welcome::Welcome::new());
         }
         app
     }
@@ -515,6 +615,7 @@ impl App {
     /// Hands the window over to the checks in `verify.rs`.
     pub fn verify(&mut self, ctx: &egui::Context, own: Option<PathBuf>) {
         let probe = Arc::<crate::verify::Probe>::default();
+        self.welcome = None;
         self.side = side::Side::new(Some(crate::verify::CHATTER.into()));
         (self.side.on, self.side.focused) = (false, false);
         self.probe = Some(probe.clone());
@@ -583,7 +684,7 @@ impl App {
         self.updates = Some(watch(&root, self.check.clone(), move || wake.request_repaint()));
         self.hand = hand::Hand::load(&root);
         self.root = Some(root);
-        self.baking = Some((0, 0));
+        (self.baking, self.thinking_from) = (Some((0, 0)), None);
     }
 
     fn pick_folder(&mut self, ctx: &egui::Context) {
@@ -627,7 +728,7 @@ impl App {
                     Change::Added(p) => ("new", p),
                     Change::Removed(p) => ("removed", p),
                     Change::Edited(p) => ("edited", p),
-                    Change::Broke(p) => ("broken", p),
+                    Change::Broke(p) => ("error", p),
                     Change::Mended(p) => ("mended", p),
                 };
                 // Whichever device the file is in blinks, on any level.
@@ -734,20 +835,17 @@ impl App {
         // A file's level stays for as long as the file has functions.
         let level = if self.calls.is_some() && self.has_level(&self.level) { self.level.clone() } else { self.tree.settle(&self.level) };
         let moved = level != self.level && !first;
-        if self.level == EVENTS && level != EVENTS {
-            self.filter = Filter::All;
-        }
         if moved {
             // The folder on screen is gone.
             self.leave_scene();
         }
         self.level = level;
-        self.read_calls();
         if self.map.is_some() {
-            // The level comes back when the map is left.
+            // The level comes back when the map is left, and its functions are read then.
             self.relay_map();
             return;
         }
+        self.read_calls();
         let intro = if first { Intro::Pour } else if moved { Intro::Still } else { Intro::Live };
         self.sync(now, intro);
         for id in [&mut self.selected, &mut self.open] {
@@ -888,18 +986,13 @@ impl App {
             }
         };
         if !from_map {
-            match self.fitted || self.open.is_some() {
-                true => self.cams.remove(&self.level),
-                false => self.cams.insert(self.level.clone(), self.fly.unwrap_or(self.cam)),
-            };
+            self.keep_cam();
         }
         self.map = None;
         let from = std::mem::replace(&mut self.level, to);
-        // Emitters is the events level, and the other way round.
-        if self.level == EVENTS && from != EVENTS {
-            (self.events_from, self.filter) = (from.clone(), Filter::Emitters);
-        } else if from == EVENTS && self.level != EVENTS {
-            self.filter = Filter::All;
+        // Emitters is the events level (see `filter()`); out of it, all files show again.
+        if events::apart(&self.level) && !events::apart(&from) {
+            (self.events_from, self.filter) = (from.clone(), Filter::All);
         }
         let out_of_file = self.calls.is_some();
         self.leave_scene();
@@ -940,10 +1033,36 @@ impl App {
         }
     }
 
+    /// Zooms by `factor`, with what is under the pointer kept under it.
+    fn zoom_at(&mut self, p: Pos2, factor: f32, view: Rect) {
+        let at = View { screen: view, cam: self.cam }.world(p);
+        self.cam.span = (self.cam.span / factor).clamp(1.0 / 8.0, self.fit(view).span * 1.6);
+        self.cam.center = at - (p - view.center()) * self.cam.span;
+        (self.fly, self.fitted) = (None, false);
+    }
+
+    /// The project's folder name.
+    fn project_name(&self) -> String {
+        self.root.as_ref().and_then(|r| r.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// Remembers where the camera is on this level, to come back to it; a level left as it was fitted is fitted again.
+    fn keep_cam(&mut self) {
+        match self.fitted || self.open.is_some() {
+            true => self.cams.remove(&self.level),
+            false => self.cams.insert(self.level.clone(), self.fly.unwrap_or(self.cam)),
+        };
+    }
+
+    /// A file on its folder's level that has a level of functions under it.
+    fn opens_into(&self, n: &Node) -> bool {
+        self.calls.is_none() && n.place == Place::Inside && self.has_level(&n.id)
+    }
+
     /// What a double click does: folders and files with functions are entered, the rest is opened.
     fn enter(&mut self, i: usize, view: Rect, now: f64) {
         let n = &self.scene.nodes[i];
-        if n.folder.is_some() || (self.calls.is_none() && n.place == Place::Inside && self.has_level(&n.id)) {
+        if n.folder.is_some() || self.opens_into(n) {
             let dir = n.path().to_string();
             self.goto(&dir, view, now);
         } else {
@@ -1168,12 +1287,7 @@ impl App {
                 return None;
             }
             if factor != 1.0 {
-                let at = v.world(p);
-                let far = self.fit(view).span * 1.6;
-                self.cam.span = (self.cam.span / factor).clamp(1.0 / 8.0, far);
-                // Keep what's under the pointer under the pointer.
-                self.cam.center = at - (p - view.center()) * self.cam.span;
-                (self.fly, self.fitted) = (None, false);
+                self.zoom_at(p, factor, view);
             }
         }
 
@@ -1192,7 +1306,7 @@ impl App {
             } else if self.open.is_some() {
                 self.close(view);
             } else if self.selected.take().is_some() {
-            } else if !self.pointed.is_empty() || (self.filter != Filter::All && self.level != EVENTS) {
+            } else if !self.pointed.is_empty() || self.filter != Filter::All {
                 self.pointed.clear();
                 self.filter = Filter::All;
             } else {
@@ -1237,14 +1351,22 @@ impl App {
         if key(Key::L) {
             self.flip_follow();
         }
+        self.take_open(&ctx);
+        hover
+    }
+
+    /// ⌘O, or a folder dropped on the window: another project. True when one was asked for.
+    fn take_open(&mut self, ctx: &egui::Context) -> bool {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::O)) {
-            self.pick_folder(&ctx);
+            self.pick_folder(ctx);
+            return true;
         }
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| p.is_dir()));
         if let Some(d) = dropped {
-            self.link(&d, &ctx);
+            self.link(&d, ctx);
+            return true;
         }
-        hover
+        false
     }
 
     fn is_dark(&self, ctx: &egui::Context) -> bool {
@@ -1266,11 +1388,17 @@ impl App {
             return Some(self.pointed.iter().copied().collect());
         }
         let pick = |f: &dyn Fn(&Node) -> bool| Some(self.scene.nodes.iter().enumerate().filter(|n| f(n.1)).map(|n| n.0).collect());
-        match self.filter {
-            Filter::Broken => pick(&|n| !n.problems.is_empty()),
+        match self.filter() {
+            Filter::Errors => pick(&|n| !n.problems.is_empty()),
             Filter::Emitters => {
                 let ends = self.scene.cords.values().filter(|c| c.kind == Wire::Event).flat_map(|c| [c.from, c.to]);
                 Some(ends.chain(self.scene.nodes.iter().enumerate().filter(|n| n.1.is_emitter()).map(|n| n.0)).collect())
+            }
+            Filter::Api => {
+                // Also who serves or calls without a cord here: a route no file in the project requests.
+                let ends = self.scene.cords.values().filter(|c| c.kind == Wire::Api).flat_map(|c| [c.from, c.to]);
+                let speak = |n: &Node| n.facts.as_ref().is_some_and(|f| f.speaks()) || events::service_of(&n.id).is_some();
+                Some(ends.chain(self.scene.nodes.iter().enumerate().filter(|n| speak(n.1)).map(|n| n.0)).collect())
             }
             Filter::All => hover.map(|i| self.neighbours(i).into_iter().collect()),
         }
@@ -1288,7 +1416,7 @@ impl App {
             reals(&sides(n.rect));
             reals(&[n.scroll.x, n.scroll.y]);
         }
-        (self.scene.version, &self.root, &self.level, hover, self.selected, self.open, &self.pointed, self.filter).hash(&mut h);
+        (self.scene.version, &self.root, &self.level, hover, self.selected, self.open, &self.pointed, self.filter()).hash(&mut h);
         (self.straight, self.flow, self.motion.crisp(), self.baking.is_some(), self.holding(), self.focus.is_some()).hash(&mut h);
         let hit = |c: &crate::find::Hit| (c.line, c.start, c.end);
         self.search.caret.as_ref().map(hit).hash(&mut h);
@@ -1359,11 +1487,13 @@ impl App {
         for (i, n) in self.scene.nodes.iter_mut().enumerate() {
             toward(&mut n.lit, lit.as_ref().is_none_or(|l| l.contains(&i)));
         }
+        // The levels apart show their own cords alone.
+        let only = self.filter().wire();
         for c in self.scene.cords.values_mut() {
             let on = match (&lit, centre) {
                 (None, _) => true,
                 (_, Some(i)) => c.from == i || c.to == i,
-                (Some(l), None) => l.contains(&c.from) && l.contains(&c.to) && (self.filter != Filter::Emitters || c.kind == Wire::Event),
+                (Some(l), None) => l.contains(&c.from) && l.contains(&c.to) && only.is_none_or(|k| c.kind == k),
             };
             toward(&mut c.lit, on);
             // Nothing gets through a broken cord, or one that is only planned.
@@ -1393,7 +1523,8 @@ impl App {
             let gone = c.dying.map_or(0.0, |d| ease_out_expo((now - d) / SHRINK));
             let on = lit.is_some() && c.lit > 0.0;
             let strong = if on { c.lit } else { 0.0 };
-            let event = c.kind == Wire::Event;
+            // Events and web requests are signals, not imports: they stand out in tone, and march.
+            let event = c.kind != Wire::Import;
             let base = if c.broken { p.bad } else { mix(p.cord, p.fg, if event { 0.45 } else { 0.0 }) };
             let quiet = if lit.is_some() { 0.16 + 0.84 * c.lit } else { if event || c.broken { 1.0 } else { dense } };
             // At rest, a cord that is only passing through gives way to the ones that belong here.
@@ -1423,6 +1554,7 @@ impl App {
             }
             let style = match () {
                 _ if c.planned => CordStyle::Dashed,
+                _ if c.kind == Wire::Api => CordStyle::Dotted,
                 _ if event => CordStyle::Striped,
                 _ if light > 0.0 => CordStyle::Flowing,
                 _ => CordStyle::Solid,
@@ -1430,7 +1562,7 @@ impl App {
             // At any zoom: what tells cords apart is their tone and their stripes.
             let width = 1.0;
             let color2 = match style {
-                CordStyle::Dashed => Color32::TRANSPARENT,
+                CordStyle::Dashed | CordStyle::Dotted => Color32::TRANSPARENT,
                 // How strong the light is, for the shader, which dithers by it.
                 // ast-grep-ignore: no-blended-fades
                 CordStyle::Flowing => Color32::from_rgba_premultiplied(p.fg.r(), p.fg.g(), p.fg.b(), (light * 255.0) as u8),
@@ -1661,15 +1793,27 @@ impl App {
                     let body = Rect::from_min_max(at, r.max - vec2(8.0, 0.0) * hz).intersect(paint.clip_rect());
                     Ink::line(paint, dir, 7.0 * hz, mono, mix(p.bg, p.mute, dim)).draw(&paint.with_clip_rect(body), at, crisp);
                 }
+                let service = events::service_of(&n.id);
                 let tag = match (&n.facts, &n.folder) {
                     // Close is there instead.
                     _ if visitor || self.focused() == Some(i) => None,
                     // Out of their folders, files say where they are from: the last two of them.
-                    _ if self.level == EVENTS => {
+                    // A service says what it is for.
+                    _ if service.is_some() => service.map(|s| crate::http::kind_of(s).to_string()),
+                    _ if events::apart(&self.level) => {
                         let file = self.real(&n.id);
                         let dir = parent(&file);
                         let short = dir.rsplitn(3, '/').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/");
                         Some(if short.len() < dir.len() { format!("…/{short}/") } else if dir.is_empty() { String::new() } else { format!("{dir}/") })
+                    }
+                    // The outside services a file calls, before its language: what handles payments shows from afar.
+                    (Some(f), _) if !f.services.is_empty() => {
+                        let mut names: Vec<&str> = f.services.keys().map(String::as_str).take(2).collect();
+                        let more = format!("+{}", f.services.len().saturating_sub(2));
+                        if f.services.len() > 2 {
+                            names.push(&more);
+                        }
+                        Some(format!("{} · {} {}", names.join(", "), f.lang.label(), f.lines.len()))
                     }
                     (Some(f), _) => Some(format!("{} {}", f.lang.label(), f.lines.len())),
                     (_, Some(f)) => Some(format!("{} {}{}", f.files, if self.calls.is_some() { "function" } else { "file" }, if f.files == 1 { "" } else { "s" })),
@@ -1723,7 +1867,7 @@ impl App {
                 self.dots.fill(paint, plate, left, mix(p.bg, p.fg, dim));
                 g.draw(paint, at + vec2(6.0, 3.0), crisp);
             }
-            if bad && r.width() > 130.0 && FONT * z < 5.0 && self.filter == Filter::Broken {
+            if bad && r.width() > 130.0 && FONT * z < 5.0 && self.filter() == Filter::Errors {
                 let t = &n.problems[0].msg;
                 Ink::line(paint, t, 10.0, mono, p.bad).draw(paint, pos2(r.left(), r.bottom() + 5.0), crisp);
             }
@@ -1736,7 +1880,7 @@ impl App {
             // A skipped folder is part of the name, and one from elsewhere needs its whole path.
             Some(_) if n.place == Place::Inside && !self.level.is_empty() => &n.path()[self.level.len() + 1..],
             Some(_) => n.path(),
-            None if n.id.starts_with(EVENTS) => events::name_of(&n.id).unwrap_or(&n.id),
+            None if events::name_of(&n.id).is_some() => events::name_of(&n.id).unwrap_or(&n.id),
             // A file that is one class: its name says nothing on each of its functions.
             None => match self.calls.as_ref().and_then(|c| c.owner.as_deref()) {
                 Some(o) if n.place == Place::Inside => {
@@ -1829,20 +1973,12 @@ impl App {
         let mid = top.center().y;
 
         let link = |ui: &mut egui::Ui, at: Pos2, align: Align2, text: &str, on: bool| -> egui::Response {
-            let g = paint.layout_no_wrap(text.into(), sans(13.0), Color32::PLACEHOLDER);
-            let r = align.anchor_size(at, g.size());
-            let res = ui.interact(r.expand2(vec2(6.0, 8.0)), ui.id().with(("link", text.split(' ').next(), at.x as i32 / 40)), Sense::click());
-            res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, text));
-            let color = if on || res.hovered() { p.fg } else { p.mute };
-            paint.galley_with_override_text_color(r.min, g, color);
-            if on {
-                paint.hline(r.x_range(), r.bottom() + 2.0, Stroke::new(1.0, p.fg));
-            }
-            res.on_hover_cursor(egui::CursorIcon::PointingHand)
+            let id = ui.id().with(("link", text.split(' ').next(), at.x as i32 / 40));
+            tab(ui, &paint, p, at, align, text, on, id)
         };
 
         // Project name, which is also the way to another project.
-        let name = self.root.as_ref().and_then(|r| r.file_name()).map_or("Mentat".into(), |n| n.to_string_lossy().into_owned());
+        let name = Some(self.project_name()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Mentat".into());
         let g = paint.layout_no_wrap(name, medium(13.0), p.fg);
         let r = Rect::from_min_size(pos2(view.left() + MARGIN, mid - g.size().y * 0.5), g.size());
         paint.galley(r.min, g, p.fg);
@@ -1871,6 +2007,9 @@ impl App {
             if ui.button("Link a project…").clicked() {
                 self.pick_folder(&ctx);
             }
+            if ui.button("Welcome and keys").clicked() {
+                self.welcome = Some(welcome::Welcome::new());
+            }
         });
         if let Some(d) = go {
             self.link(&d, &ctx);
@@ -1882,11 +2021,14 @@ impl App {
         // Counts are for the whole project, so a fault three levels down still shows up here.
         let files = self.graph.nodes.len();
         let broken = self.graph.nodes.values().filter(|n| !n.problems.is_empty()).count();
-        let emitters = self.graph.nodes.values().filter(|n| !n.facts.emits.is_empty() || n.facts.posts).count();
+        let emitters = self.graph.nodes.values().filter(|n| n.facts.emits_any()).count();
+        let api = events::ends(&self.graph, APIS).len();
         let mut x = (view.left() + view.width() * 0.25).max(r.right() + 40.0);
-        for (f, label, n) in [(Filter::All, "All", files), (Filter::Emitters, "Emitters", emitters), (Filter::Broken, "Broken", broken)] {
-            let res = link(ui, pos2(x, mid), Align2::LEFT_CENTER, label, self.filter == f);
-            let count = paint.text(pos2(res.rect.right() - 3.0, mid - 9.0), Align2::LEFT_TOP, n, mono(10.0), if f == Filter::Broken && n > 0 { p.bad } else { p.mute });
+        let counts = [files, emitters, api, broken];
+        // API only where there is some: most projects have no web in them.
+        for (f, n) in Filter::ALL.into_iter().zip(counts).filter(|f| f.0 != Filter::Api || f.1 > 0) {
+            let res = link(ui, pos2(x, mid), Align2::LEFT_CENTER, f.label(), self.filter() == f);
+            let count = paint.text(pos2(res.rect.right() - 3.0, mid - 9.0), Align2::LEFT_TOP, n, mono(10.0), if f == Filter::Errors && n > 0 { p.bad } else { p.mute });
             if res.clicked() {
                 self.choose_filter(f, view, now);
             }
@@ -1969,8 +2111,8 @@ impl App {
                 let here = k + 1 == trail.len();
                 let text = match (k, level) {
                     (_, None) => "Map".to_string(),
-                    (_, Some(level)) if level == EVENTS => "Emitters".to_string(),
-                    (1, _) => self.root.as_ref().and_then(|r| r.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    (_, Some(level)) if events::apart(level) => Filter::of_level(level).map_or("", Filter::label).to_string(),
+                    (1, _) => self.project_name(),
                     (_, Some(level)) => {
                         let above = trail[k - 1].as_deref().unwrap_or_default();
                         level[if above.is_empty() { 0 } else { above.len() + 1 }..].to_string()
@@ -2040,7 +2182,7 @@ impl App {
         }
         for (k, (t, verb, path)) in self.log.iter().rev().take(5).enumerate() {
             let a = (1.0 - (now - t - 6.0) / 2.0).clamp(0.0, 1.0) as f32;
-            let c = if *verb == "broken" { p.bad } else { p.fg };
+            let c = if *verb == "error" { p.bad } else { p.fg };
             let r = paint.text(pos2(view.left() + MARGIN, bottom.top() - 8.0 - k as f32 * 17.0), Align2::LEFT_BOTTOM, format!("{verb:<8} {path}"), mono(11.0), c);
             self.dots.fill(&paint, r, 1.0 - a, p.bg);
         }
@@ -2054,7 +2196,7 @@ impl App {
         let Some(i) = self.selected.filter(|_| self.focus.is_none()) else { return };
         let n = &self.scene.nodes[i];
         let (mut go, mut add, mut focus, mut code): (Option<String>, bool, bool, bool) = (None, false, false, false);
-        let inside = self.calls.is_none() && n.place == Place::Inside && self.has_level(&n.id);
+        let inside = self.opens_into(n);
         let listener = self.listener();
         let area = Rect::from_min_max(pos2(view.right() - PANEL - MARGIN, view.top() + HEADER + 8.0), pos2(view.right() - MARGIN, view.bottom() - FOOTER - 8.0));
         let link = |ui: &mut egui::Ui, text: &str, to: &str, color: Color32, go: &mut Option<String>| {
@@ -2070,6 +2212,14 @@ impl App {
         let title = |ui: &mut egui::Ui, t: &str, n: usize| {
             ui.add_space(14.0);
             ui.label(egui::RichText::new(format!("{t}  {n}")).font(sans(13.0)).color(p.mute));
+        };
+        // A few lines under a heading, muted: how a file calls another, or a service.
+        let quiet = |ui: &mut egui::Ui, id: egui::Id, lines: &[String]| {
+            ui.indent(id, |ui| {
+                for l in lines.iter().take(6) {
+                    ui.label(egui::RichText::new(l).font(mono(11.0)).color(p.mute));
+                }
+            });
         };
         // From the whole graph rather than this level's cords, so folders name the files behind each cord.
         let mine = |f: &str| if n.folder.is_some() { within(n.path(), f) } else { f == n.id };
@@ -2156,6 +2306,35 @@ impl App {
                             list.keys().for_each(|h| link(ui, &self.real(h), h, p.fg, &mut go));
                         }
                     }
+                    // The web: the routes it serves, who calls them or it, what it calls, and the outside services it uses.
+                    let file = n.facts.as_ref().filter(|_| n.folder.is_none());
+                    let routes = file.map_or(&[][..], |f| &f.routes);
+                    if !routes.is_empty() {
+                        title(ui, "Serves", routes.len());
+                        for r in routes {
+                            ui.label(egui::RichText::new(r.label()).font(mono(11.0)).color(p.fg));
+                        }
+                    }
+                    for (t, out) in [("Called by", true), ("Calls", false)] {
+                        let mut list = wired(out, Wire::Api);
+                        // Services have their own list below.
+                        list.retain(|h, _| events::service_of(h).is_none());
+                        if !list.is_empty() {
+                            title(ui, t, list.len());
+                            for (h, names) in &list {
+                                link(ui, &self.real(h), h, p.fg, &mut go);
+                                quiet(ui, egui::Id::new((t, h)), names);
+                            }
+                        }
+                    }
+                    let services = file.map(|f| &f.services).filter(|s| !s.is_empty());
+                    if let Some(services) = services {
+                        title(ui, "Services", services.len());
+                        for (name, how) in services {
+                            ui.label(egui::RichText::new(crate::http::service_line(name)).font(medium(13.0)).color(p.fg));
+                            quiet(ui, egui::Id::new(name), how);
+                        }
+                    }
                 });
             });
         });
@@ -2175,18 +2354,25 @@ impl App {
         }
     }
 
-    /// Nothing linked yet, or the first read is still going.
-    fn cover(&mut self, ui: &mut egui::Ui, view: Rect, p: &Palette) {
+    /// Nothing linked yet, or the first read is still going. Returns how long until the cover moves again (0: now).
+    fn cover(&mut self, ui: &mut egui::Ui, view: Rect, p: &Palette, now: f64) -> Option<f64> {
         let ctx = ui.ctx().clone();
         let paint = ui.painter().clone();
         let at = pos2(view.left() + MARGIN, view.center().y - 60.0);
+        if self.baking.is_none() {
+            self.thinking_from = None;
+        }
         if let Some((done, total)) = self.baking {
-            let r = paint.text(at, Align2::LEFT_TOP, "Baking", medium(56.0), p.fg);
+            let (word, share, next) = thinking(now - *self.thinking_from.get_or_insert(now));
+            let r = paint.text(at, Align2::LEFT_TOP, word, medium(56.0), p.fg);
+            if share > 0.0 {
+                self.dots.fill(&paint, Rect::from_min_max(r.min - vec2(4.0, 4.0), pos2(view.right(), r.max.y + 4.0)), share, p.bg);
+            }
             let line = if total > 0 { format!("{done} of {total} files") } else { "Looking for files".into() };
             paint.text(pos2(at.x + 3.0, r.bottom() + 8.0), Align2::LEFT_TOP, line, mono(11.0), p.mute);
             let w = (view.width() - MARGIN * 2.0) * done as f32 / total.max(1) as f32;
             paint.hline(at.x..=at.x + w, r.bottom() + 36.0, Stroke::new(1.0, p.fg));
-            return;
+            return Some(next);
         }
         let empty = self.root.is_some();
         let waiting = self.side.agent().filter(|_| !empty).map(String::from);
@@ -2199,6 +2385,7 @@ impl App {
         if res.clicked() {
             self.pick_folder(&ctx);
         }
+        None
     }
 
     /// Tells the agent's side what the person is looking at.
@@ -2209,10 +2396,11 @@ impl App {
             let first = (n.scroll.y / LINE) as usize + 1;
             [first, first + ((n.rect.height() - HEAD) / LINE) as usize]
         });
-        let filter = match self.filter {
+        let filter = match self.filter() {
             Filter::All => "all",
             Filter::Emitters => "emitters",
-            Filter::Broken => "broken",
+            Filter::Api => "api",
+            Filter::Errors => "errors",
         };
         let key = format!("{} {:?} {:?} {lines:?} {filter} {:?} {:p}", self.level, at(self.selected), at(self.open), self.hidden, Arc::as_ptr(&self.whole));
         if key != self.published {
@@ -2305,12 +2493,13 @@ impl eframe::App for App {
         }
         let level = self.level.clone();
         // Indices don't survive a change of level.
-        let hover = match self.map.is_some() {
-            true => {
+        let hover = match (self.welcome.is_some(), self.map.is_some()) {
+            (true, _) => None,
+            (_, true) => {
                 busy |= self.map_input(ui, view, now, dt);
                 None
             }
-            false => self.input(ui, view, now).filter(|_| level == self.level),
+            _ => self.input(ui, view, now).filter(|_| level == self.level),
         };
         if let Some(t) = self.fly {
             let k = 1.0 - (-dt * 7.0).exp();
@@ -2326,12 +2515,18 @@ impl eframe::App for App {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        if self.map.is_some() {
+        if self.welcome.is_some() {
+            self.welcome_ui(ui, view, &p);
+        } else if self.map.is_some() {
             self.map_draw(ui, view, &p);
         } else if self.scene.nodes.iter().any(|n| !n.gone(now)) {
             busy |= self.show_patch(ui, view, hover, &p, (now, dt), stirring);
-        } else {
-            self.cover(ui, view, &p);
+        } else if let Some(wait) = self.cover(ui, view, &p, now) {
+            if wait <= 0.0 {
+                busy = true;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            }
         }
         if std::mem::take(&mut self.cut) {
             self.cut_at = now;
@@ -2368,6 +2563,17 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn thinking_words() {
+        assert_eq!(super::thinking(0.0), ("Thinking", 0.0, super::THOUGHT - super::SWAP / 2.0));
+        let (w, share, next) = super::thinking(super::THOUGHT - 0.05);
+        assert!(w == "Thinking" && share > 0.5 && next == 0.0, "the first word dithers away");
+        let (w, share, _) = super::thinking(super::THOUGHT + 0.05);
+        assert!(w == "Computing" && share > 0.5, "the next comes out of the dither");
+        assert_eq!(super::thinking(super::THOUGHT * 3.0 + 1.0).0, "Plans within plans");
+        assert_eq!(super::thinking(super::THOUGHT * 10.0 + 1.0).0, "Thinking", "and round again");
+    }
+
     use super::*;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
@@ -2375,10 +2581,16 @@ mod tests {
 
     const SIZE: Vec2 = vec2(1480.0, 920.0);
 
+    /// A test window as the real one draws: kittest's predictable texture filtering clamps, so the 8x8 dither would not repeat.
+    fn builder() -> egui_kittest::HarnessBuilder<App> {
+        let render = eframe::egui_wgpu::RendererOptions { predictable_texture_filtering: false, ..eframe::egui_wgpu::RendererOptions::PREDICTABLE };
+        Harness::builder().with_size(SIZE).with_pixels_per_point(2.0).with_step_dt(1.0 / 60.0).with_render_options(render)
+    }
+
     fn window(dir: &Path) -> Harness<'static, App> {
         let dir = dir.to_path_buf();
         // Follow would take the view away from what most tests look at; `follows_work` turns it on.
-        Harness::builder().with_size(SIZE).with_pixels_per_point(2.0).with_step_dt(1.0 / 60.0).wgpu().build_eframe(move |cc| {
+        builder().wgpu().build_eframe(move |cc| {
             let mut a = App::new(cc, Some(dir), None, None);
             a.follow = false;
             a
@@ -2391,6 +2603,81 @@ mod tests {
             img.save(format!("{dir}/{name}.png")).unwrap();
         }
         img
+    }
+
+    /// The pointer to `p`, then `times` clicks there, then time to settle.
+    fn click(h: &mut Harness<'_, App>, p: Pos2, times: usize) {
+        h.event(egui::Event::PointerMoved(p));
+        h.step();
+        for _ in 0..times {
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            }
+            h.step();
+        }
+        h.run_steps(90);
+    }
+
+    #[test]
+    fn thinking_cover() {
+        let dir = std::env::temp_dir().join(format!("mentat-thinking-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = window(&dir);
+        until(&mut h, "bake", |a| a.baking.is_none());
+        h.run_steps(90);
+        let now = h.ctx.input(|i| i.time);
+        // A long first read, three words in: still, then halfway through a swap.
+        let a = h.state_mut();
+        (a.baking, a.thinking_from) = (Some((3, 10)), Some(now - THOUGHT * 3.0 - 1.0));
+        h.step();
+        let still = shot(&mut h, "thinking");
+        h.state_mut().thinking_from = Some(h.ctx.input(|i| i.time) - THOUGHT * 4.0 + SWAP / 4.0 + 1.0 / 60.0);
+        h.step();
+        let swap = shot(&mut h, "thinking-swap");
+        let ink = |img: &image::RgbaImage| img.pixels().filter(|p| p.0[0] > 128).count();
+        // Halfway: the word keeps some of its pixels, not all and not none.
+        assert!(ink(&swap) < ink(&still) && ink(&swap) > ink(&still) / 4, "{} of {}", ink(&swap), ink(&still));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn welcome_first() {
+        // A true first start: no project given and none from before.
+        let mut h = builder().wgpu().build_eframe(|cc| {
+            let mut a = App::new(cc, None, None, None);
+            a.welcome = Some(welcome::Welcome::new());
+            a
+        });
+        h.run_steps(60);
+        shot(&mut h, "welcome-first");
+        // Each agent has its own way in; Pi reads a file.
+        h.get_by_label("Pi").click();
+        h.run_steps(3);
+        shot(&mut h, "welcome-pi");
+        let _ = h.get_by_label("Load your first project");
+    }
+
+    #[test]
+    fn welcome() {
+        let dir = std::env::temp_dir().join(format!("mentat-welcome-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.js"), "export const a = 1;\n").unwrap();
+        let mut h = window(&dir);
+        h.state_mut().welcome = Some(welcome::Welcome::new());
+        until(&mut h, "bake", |a| a.baking.is_none());
+        h.run_steps(30);
+        // It has the keys and the pointer: U does not go up to the map behind it.
+        h.key_press(Key::U);
+        h.run_steps(5);
+        assert!(h.state().map.is_none() && h.state().welcome.is_some());
+        let _ = h.get_by_label("Copy");
+        shot(&mut h, "welcome");
+        let name = format!("Open {}", dir.file_name().unwrap().to_string_lossy());
+        h.get_by_label(&name).click();
+        h.run_steps(60);
+        assert!(h.state().welcome.is_none());
+        assert!(h.state().scene.nodes.iter().any(|n| n.alive()), "the project shows once it is gone");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Steps frames until `ok`, with real time passing for the watcher thread.
@@ -3289,6 +3576,61 @@ exec cat"#;
 
     /// Emitters is a level of its own: every file that emits or listens, out of its folder, wired by events alone.
     #[test]
+    fn api_view() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-api-{}", std::process::id()));
+        for d in ["app/api/checkout", "app/api/login", "app/api/health", "src/ui", ".git"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let write = |p: &str, s: &str| std::fs::write(dir.join(p), s).unwrap();
+        write("app/api/checkout/route.ts", "import Stripe from 'stripe';\n\nconst stripe = new Stripe(process.env.STRIPE_KEY!);\n\nexport async function POST(req: Request) {\n  const items = await req.json();\n  const session = await stripe.checkout.sessions.create({ line_items: items, mode: 'payment' });\n  return Response.json({ url: session.url });\n}\n");
+        write("app/api/login/route.ts", "import NextAuth from 'next-auth';\n\nconst auth = NextAuth({ providers: [] });\n\nexport async function POST(req: Request) {\n  return auth.handlers.POST(req);\n}\n");
+        write("app/api/health/route.ts", "export function GET() {\n  return new Response('ok');\n}\n");
+        write("src/cart.ts", "export async function pay(items: string[]) {\n  const r = await fetch('/api/checkout', { method: 'POST', body: JSON.stringify(items) });\n  location.href = (await r.json()).url;\n}\n");
+        write("src/ui/buy.ts", "import { pay } from '../cart';\n\nexport function buy(el: HTMLElement, items: string[]) {\n  el.onclick = () => pay(items);\n}\n");
+        write("src/ui/login.ts", "export async function login(name: string, word: string) {\n  await fetch('/api/login', { method: 'POST', body: JSON.stringify({ name, word }) });\n}\n");
+        write("src/weather.ts", "export async function forecast(lat: number, lon: number) {\n  const r = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}`);\n  return r.json();\n}\n");
+        let mut h = window(&dir);
+        until(&mut h, "bake", |a| a.graph.nodes.len() == 7 && a.baking.is_none());
+        let a = h.state();
+        let api = |from: &str, to: &str| a.graph.edges.get(&(from.into(), to.into(), Wire::Api)).map(|e| e.names.clone());
+        assert_eq!(api("app/api/checkout/route.ts", "src/cart.ts"), Some(vec!["POST /api/checkout".to_string()]));
+        assert_eq!(api("app/api/login/route.ts", "src/ui/login.ts"), Some(vec!["POST /api/login".to_string()]));
+        assert_eq!(events::ends(&a.graph, APIS).len(), 6, "the routes, their callers and the weather; not the button");
+        h.run_steps(120);
+        shot(&mut h, "api-files");
+
+        h.get_by_label("API").click();
+        h.run_steps(150);
+        let a = h.state();
+        assert_eq!((a.level.as_str(), a.filter()), (APIS, Filter::Api));
+        let shown: BTreeSet<String> = a.scene.nodes.iter().filter(|n| n.alive()).map(|n| a.real(&n.id)).collect();
+        let want: BTreeSet<String> =
+            ["Stripe", "Auth.js", "api.open-meteo.com", "app/api/checkout/route.ts", "app/api/login/route.ts", "app/api/health/route.ts", "src/cart.ts", "src/ui/login.ts", "src/weather.ts"].map(String::from).into();
+        assert_eq!(shown, want);
+        let cord = |from: &str, to: &str| a.scene.cords.values().any(|c| c.dying.is_none() && c.kind == Wire::Api && a.scene.nodes[c.from].id == from && a.scene.nodes[c.to].id == to);
+        assert!(cord(&events::service("Stripe"), &events::device_in(APIS, "app/api/checkout/route.ts")), "payments, to the file that takes them");
+        assert!(cord(&events::device_in(APIS, "app/api/checkout/route.ts"), &events::device_in(APIS, "src/cart.ts")), "and on to the file that asks for them");
+        assert!(cord(&events::service("api.open-meteo.com"), &events::device_in(APIS, "src/weather.ts")));
+        assert_eq!(a.trail().last().map(String::as_str), Some(APIS));
+        let lit = a.lit(None).unwrap_or_default();
+        assert!(a.scene.nodes.iter().enumerate().filter(|n| n.1.alive()).all(|n| lit.contains(&n.0)), "every device on the level is lit, the health route no file calls too");
+        shot(&mut h, "api-level");
+
+        let i = h.state().scene.index[&events::device_in(APIS, "app/api/checkout/route.ts")];
+        let view = Rect::from_min_size(Pos2::ZERO, SIZE);
+        h.state_mut().select(i, view);
+        h.run_steps(40);
+        for label in ["Serves  1", "POST /api/checkout", "Called by  1", "Services  1", "Stripe · payments"] {
+            assert!(h.query_all_by_label(label).next().is_some(), "the panel says {label}");
+        }
+        assert!(h.query_by_label("Calls  1").is_none(), "Stripe is a service, not a route it calls");
+        shot(&mut h, "api-panel");
+        h.get_by_label("All").click();
+        h.run_steps(120);
+        assert_ne!(h.state().level, APIS, "All goes back");
+    }
+
+    #[test]
     fn emitters_view() {
         let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-events-{}", std::process::id()));
         for d in ["src/net", "src/ui/list", "src/ui/chart", "lib", ".git"] {
@@ -3302,20 +3644,19 @@ exec cat"#;
         let mut h = window(&dir);
         until(&mut h, "bake", |a| a.graph.nodes.len() == 5 && a.baking.is_none());
         h.run_steps(120);
-        let level = h.state().level.clone();
 
         h.get_by_label("Emitters").click();
         h.run_steps(120);
         let a = h.state();
-        assert_eq!((a.level.as_str(), a.filter), (EVENTS, Filter::Emitters));
+        assert_eq!((a.level.as_str(), a.filter()), (EVENTS, Filter::Emitters));
         let files: BTreeSet<String> = a.scene.nodes.iter().filter(|n| n.alive()).map(|n| a.real(&n.id)).collect();
         let want: BTreeSet<String> = ["src/net/loader.js", "src/ui/list/list.js", "src/ui/chart/chart.js"].map(String::from).into();
         assert_eq!(files, want, "only who emits and who listens, from every folder");
-        let loader = events::device("src/net/loader.js");
-        let heard = |a: &App, to: &str| a.scene.cords.values().any(|c| c.dying.is_none() && c.kind == Wire::Event && a.scene.nodes[c.from].id == loader && a.scene.nodes[c.to].id == events::device(to));
+        let loader = events::device_in(EVENTS, "src/net/loader.js");
+        let heard = |a: &App, to: &str| a.scene.cords.values().any(|c| c.dying.is_none() && c.kind == Wire::Event && a.scene.nodes[c.from].id == loader && a.scene.nodes[c.to].id == events::device_in(EVENTS, to));
         assert!(heard(a, "src/ui/list/list.js") && heard(a, "src/ui/chart/chart.js"), "the emitter wired to both listeners");
         assert!(a.scene.cords.values().all(|c| c.kind == Wire::Event), "events alone");
-        let top = |a: &App, f: &str| a.scene.get(&events::device(f)).unwrap().home.top();
+        let top = |a: &App, f: &str| a.scene.get(&events::device_in(EVENTS, f)).unwrap().home.top();
         assert!(top(a, "src/net/loader.js") < top(a, "src/ui/list/list.js"), "the emitter above its listeners");
         assert_eq!(a.trail().last().map(String::as_str), Some(EVENTS));
         assert_eq!(h.get_all_by_label("Emitters").count(), 2, "the filter, and the breadcrumb");
@@ -3345,7 +3686,6 @@ exec cat"#;
         h.get_by_label("All").click();
         h.run_steps(30);
         assert_eq!(h.state().level, "src/net");
-        let _ = level;
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3378,17 +3718,6 @@ exec cat"#;
         let at = |h: &Harness<'_, App>, path: &str| {
             let a = h.state();
             View { screen: view, cam: a.cam }.pos(a.map.as_ref().unwrap().land.rect_of(path).unwrap().min + vec2(6.0, 8.0))
-        };
-        let click = |h: &mut Harness<'_, App>, p: Pos2, times: usize| {
-            h.event(egui::Event::PointerMoved(p));
-            h.step();
-            for _ in 0..times {
-                for pressed in [true, false] {
-                    h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
-                }
-                h.step();
-            }
-            h.run_steps(90);
         };
 
         // A building picked shows what it imports and what imports it.
@@ -3455,53 +3784,6 @@ exec cat"#;
         println!("60 frames: {:?}", t.elapsed());
     }
 
-    /// `MENTAT_EVENTS=/project MENTAT_PNG=/dir cargo test events_of`: a real project's events level, as a picture.
-    #[test]
-    fn events_of() {
-        let Ok(dir) = std::env::var("MENTAT_EVENTS") else { return };
-        let mut h = window(Path::new(&dir));
-        until(&mut h, "bake", |a| !a.graph.nodes.is_empty() && a.baking.is_none());
-        h.run_steps(60);
-        h.get_by_label("Emitters").click();
-        h.run_steps(240);
-        let a = h.state();
-        println!("{}: {} devices, {} cords", a.level == EVENTS, a.scene.nodes.iter().filter(|n| n.alive()).count(), a.scene.cords.len());
-        for n in a.scene.nodes.iter().filter(|n| n.alive()) {
-            println!("  {}", a.real(&n.id));
-        }
-        shot(&mut h, "events-of");
-    }
-
-    /// `MENTAT_ENTER=/project:folder:file cargo test enter_by_hand`: into a real folder, then a double-click on a file there.
-    #[test]
-    fn enter_by_hand() {
-        let Ok(spec) = std::env::var("MENTAT_ENTER") else { return };
-        let mut it = spec.split(':');
-        let (dir, folder, file) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
-        let mut h = window(Path::new(dir));
-        until(&mut h, "bake", |a| !a.graph.nodes.is_empty() && a.baking.is_none());
-        h.run_steps(60);
-        let view = Rect::from_min_size(Pos2::ZERO, SIZE);
-        h.state_mut().goto(folder, view, 0.0);
-        h.run_steps(240);
-        let a = h.state();
-        let n = a.scene.get(file).unwrap_or_else(|| panic!("{file} not a device on {}", a.level));
-        let p = View { screen: view, cam: a.cam }.pos(n.rect.center());
-        println!("level {}, {file} at {p:?}, has functions: {}", a.level, a.has_level(file));
-        h.event(egui::Event::PointerMoved(p));
-        h.step();
-        for _ in 0..2 {
-            for pressed in [true, false] {
-                h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
-            }
-            h.step();
-        }
-        h.run_steps(240);
-        let a = h.state();
-        println!("after double-click: level {}, open {:?}, {} devices", a.level, a.open, a.scene.nodes.iter().filter(|n| n.alive()).count());
-        shot(&mut h, "enter-by-hand");
-    }
-
     /// `MENTAT_FILE=/project:path/in/it MENTAT_PNG=/dir cargo test file_view`: a real file's level, as a picture.
     #[test]
     fn file_view() {
@@ -3545,17 +3827,6 @@ exec cat"#;
         let at = |h: &Harness<'_, App>, id: &str| {
             let a = h.state();
             View { screen: view, cam: a.cam }.pos(a.scene.get(id).unwrap_or_else(|| panic!("no {id}")).rect.center())
-        };
-        let click = |h: &mut Harness<'_, App>, p: Pos2, times: usize| {
-            h.event(egui::Event::PointerMoved(p));
-            h.step();
-            for _ in 0..times {
-                for pressed in [true, false] {
-                    h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
-                }
-                h.step();
-            }
-            h.run_steps(90);
         };
         let level = h.state().level.clone();
 

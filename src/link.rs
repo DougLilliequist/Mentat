@@ -182,8 +182,12 @@ pub fn home() -> PathBuf {
     if let Some(h) = std::env::var_os("MENTAT_HOME") {
         return h.into();
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
-    home.join(".mentat")
+    user_home().unwrap_or_default().join(".mentat")
+}
+
+/// The user's home folder, on Unix and on Windows.
+pub fn user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
 }
 
 /// Stands for a project in the name of a file. Short and stable: a socket path can't exceed about 100 bytes.
@@ -195,11 +199,17 @@ pub fn id(root: &Path) -> String {
     format!("{h:016x}")
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn socket_path(root: &Path) -> PathBuf {
     home().join(format!("{}.sock", id(root)))
 }
 
-/// Removes the socket when the window closes or switches project.
+/// Where a window on Windows says which port it listens on, and the key it wants.
+fn port_path(root: &Path) -> PathBuf {
+    home().join(format!("{}.port", id(root)))
+}
+
+/// Removes the socket, or the port file, when the window closes or switches project.
 pub struct Server(PathBuf);
 
 impl Drop for Server {
@@ -208,6 +218,28 @@ impl Drop for Server {
     }
 }
 
+/// One command in, one answer out. With a `key`, only a command that carries it.
+fn answer(read: impl std::io::Read, mut write: impl Write, shared: &Shared, key: Option<&str>) {
+    let mut line = String::new();
+    if BufReader::new(read).read_line(&mut line).is_err() {
+        return;
+    }
+    let reply = match serde_json::from_str::<Value>(&line) {
+        Ok(cmd) if key.is_some_and(|k| cmd["key"] != k) => json!({ "error": "that is not this window's key" }),
+        Ok(cmd) => shared.apply(&cmd),
+        Err(e) => json!({ "error": e.to_string() }),
+    };
+    let _ = writeln!(write, "{reply}");
+}
+
+fn ask(read: impl std::io::Read, mut write: impl Write, cmd: &Value) -> Option<Value> {
+    writeln!(write, "{cmd}").ok()?;
+    let mut line = String::new();
+    BufReader::new(read).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+/// Unix: a socket in `home()`, which only this user can open.
 #[cfg(unix)]
 pub fn serve(root: &Path, shared: Shared, wake: impl Fn() + Send + 'static) -> Option<Server> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -224,15 +256,7 @@ pub fn serve(root: &Path, shared: Shared, wake: impl Fn() + Send + 'static) -> O
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-            let mut line = String::new();
-            if BufReader::new(&stream).read_line(&mut line).is_err() {
-                continue;
-            }
-            let reply = match serde_json::from_str(&line) {
-                Ok(cmd) => shared.apply(&cmd),
-                Err(e) => json!({ "error": e.to_string() }),
-            };
-            let _ = writeln!(&stream, "{reply}");
+            answer(&stream, &stream, &shared, None);
             wake();
         }
     });
@@ -244,18 +268,87 @@ pub fn serve(root: &Path, shared: Shared, wake: impl Fn() + Send + 'static) -> O
 pub fn call(root: &Path, cmd: &Value) -> Option<Value> {
     let stream = std::os::unix::net::UnixStream::connect(socket_path(root)).ok()?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).ok()?;
-    writeln!(&stream, "{cmd}").ok()?;
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).ok()?;
-    serde_json::from_str(&line).ok()
+    ask(&stream, &stream, cmd)
 }
 
 #[cfg(not(unix))]
-pub fn serve(_: &Path, _: Shared, _: impl Fn() + Send + 'static) -> Option<Server> {
-    None
+pub fn serve(root: &Path, shared: Shared, wake: impl Fn() + Send + 'static) -> Option<Server> {
+    serve_tcp(root, shared, wake)
 }
 
 #[cfg(not(unix))]
-pub fn call(_: &Path, _: &Value) -> Option<Value> {
-    None
+pub fn call(root: &Path, cmd: &Value) -> Option<Value> {
+    call_tcp(root, cmd)
+}
+
+/// Windows: a port on this machine only. Any program here can reach a port, so each command carries a key from the port
+/// file, which is in the user's own folder.
+#[cfg_attr(unix, allow(dead_code))]
+fn serve_tcp(root: &Path, shared: Shared, wake: impl Fn() + Send + 'static) -> Option<Server> {
+    if call_tcp(root, &json!({ "do": "look" })).is_some() {
+        return None; // another window already speaks for this project
+    }
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let key = new_key();
+    let path = port_path(root);
+    std::fs::create_dir_all(home()).ok()?;
+    std::fs::write(&path, format!("{} {key}", listener.local_addr().ok()?.port())).ok()?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            answer(&stream, &stream, &shared, Some(&key));
+            wake();
+        }
+    });
+    Some(Server(path))
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn call_tcp(root: &Path, cmd: &Value) -> Option<Value> {
+    let file = std::fs::read_to_string(port_path(root)).ok()?;
+    let (port, key) = file.trim().split_once(' ')?;
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], port.parse().ok()?));
+    let stream = std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_secs(1)).ok()?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).ok()?;
+    let mut cmd = cmd.clone();
+    cmd["key"] = json!(key);
+    ask(&stream, &stream, &cmd)
+}
+
+/// 128 bits no other program can guess: the standard library seeds each `RandomState` from the system.
+#[cfg_attr(unix, allow(dead_code))]
+fn new_key() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let part = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+        h.finish()
+    };
+    format!("{:016x}{:016x}", part(), part())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The link Windows uses, run here too: it answers with the key, refuses without it, and one window speaks for a project.
+    #[test]
+    fn tcp_link() {
+        let root = std::env::temp_dir().join(format!("mentat-tcp-{}", std::process::id()));
+        let shared = Shared::default();
+        let server = serve_tcp(&root, shared.clone(), || {}).expect("a port");
+        let marked = call_tcp(&root, &json!({ "do": "mark", "path": "src/a.js", "state": "working", "text": "on it" })).expect("an answer");
+        assert!(marked["error"].is_null(), "{marked}");
+        assert_eq!(shared.lock().marks.len(), 1);
+        let file = std::fs::read_to_string(port_path(&root)).unwrap();
+        let port: u16 = file.split(' ').next().unwrap().parse().unwrap();
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let refused = ask(&stream, &stream, &json!({ "do": "clear" })).expect("an answer");
+        assert!(refused["error"].is_string(), "{refused}");
+        assert_eq!(shared.lock().marks.len(), 1, "a command without the key changes nothing");
+        assert!(serve_tcp(&root, Shared::default(), || {}).is_none(), "a second window leaves the project to the first");
+        drop(server);
+        assert!(call_tcp(&root, &json!({ "do": "look" })).is_none(), "gone with its window");
+        assert!(new_key() != new_key());
+    }
 }

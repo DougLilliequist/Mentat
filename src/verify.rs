@@ -194,6 +194,12 @@ impl Hand {
         start.elapsed().as_millis()
     }
 
+    /// Waits, up to `limit` from `start`, until no frames are drawn; how long that took from `start`.
+    fn until_still(&self, start: Instant, limit: Duration) -> u128 {
+        while start.elapsed() < limit && self.cost(|| ms(100)).0 > 0 {}
+        start.elapsed().as_millis()
+    }
+
     fn check(&mut self, ok: bool, what: &str, got: String) {
         self.failed += !ok as usize;
         println!("{}  {what:<58} {got}", if ok { "ok  " } else { "FAIL" });
@@ -426,8 +432,7 @@ impl Hand {
         // Follow takes the view there first.
         let start = Instant::now();
         ms(300);
-        while start.elapsed() < Duration::from_secs(6) && self.cost(|| ms(100)).0 > 0 {}
-        let t = start.elapsed().as_millis();
+        let t = self.until_still(start, Duration::from_secs(6));
         let c = self.rest();
         self.check(t < 3000 && c.0 <= 1, "an agent is at work on a file: the view goes there, then rests", format!("{t} ms, then {}", quiet(c)));
         self.shared.apply(&json!({ "do": "clear" }));
@@ -483,9 +488,7 @@ impl Hand {
         });
         let frame = each(spent().1 - was.1, c.0);
         self.check(c.0 >= 10 && frame < 8.0, "the pointer at its edge moves it, under 8 ms a frame", format!("{} frames, {frame:.2} ms", c.0));
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(8) && self.cost(|| ms(100)).0 > 0 {}
-        let t = start.elapsed().as_millis();
+        let t = self.until_still(Instant::now(), Duration::from_secs(8));
         let c = self.rest();
         self.check(t < 6000 && c.0 <= 1, "at the end of the map it stops, the pointer still there", format!("{t} ms, then {}", quiet(c)));
         self.at(self.nowhere());

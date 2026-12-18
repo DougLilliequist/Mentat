@@ -97,6 +97,8 @@ pub struct Term {
     hidden: Arc<std::sync::atomic::AtomicBool>,
     /// When the last paste brought text: a ⌘V without any is an image, for the program to read itself.
     pasted: Option<std::time::Instant>,
+    /// The script a runner (`node`) runs in front, by its process group: read again only when the group changes.
+    script: std::sync::Mutex<Option<(i32, String)>>,
     pub over: bool,
 }
 
@@ -124,7 +126,7 @@ impl Term {
         let pty = run.channel();
         let _ = ear.pty.set(pty.clone());
         run.spawn();
-        Ok(Term { emu, pty, events, size, cell: vec2(8.0, 16.0), wheel: 0.0, held: None, at: (0, 0), preedit: String::new(),
+        Ok(Term { emu, pty, events, size, cell: vec2(8.0, 16.0), wheel: 0.0, held: None, at: (0, 0), preedit: String::new(), script: Default::default(),
             #[cfg(unix)]
             tty,
             hidden,
@@ -148,7 +150,18 @@ impl Term {
         if group <= 0 {
             return None;
         }
-        name_of(group)
+        let name = name_of(group)?;
+        // An agent written for Node (Pi; Codex from npm) runs as `node <its script>`: the script names it.
+        if !RUNNERS.contains(&name.as_str()) {
+            return Some(name);
+        }
+        let mut known = self.script.lock().ok()?;
+        if let Some((_, s)) = known.as_ref().filter(|k| k.0 == group) {
+            return Some(s.clone());
+        }
+        let s = args_of(group).and_then(|a| script(&a)).unwrap_or(name);
+        *known = Some((group, s.clone()));
+        Some(s)
     }
 
     #[cfg(not(unix))]
@@ -472,8 +485,51 @@ fn name_of(pid: i32) -> Option<String> {
     std::fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|s| s.trim().to_string())
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn args_of(pid: i32) -> Option<Vec<String>> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect())
+}
+
+/// A process's arguments, from the kernel: argc, the executable's path, padding, then argv.
+#[cfg(target_os = "macos")]
+fn args_of(pid: i32) -> Option<Vec<String>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut len = buf.len();
+    // SAFETY: the buffer is as long as `len` says; the kernel writes at most that.
+    let ok = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+    if ok != 0 || len < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?) as usize;
+    let mut parts = buf[4..len].split(|b| *b == 0).filter(|a| !a.is_empty()).skip(1);
+    Some(parts.by_ref().take(argc).map(|a| String::from_utf8_lossy(a).into_owned()).collect())
+}
+
+/// Programs that run an agent written in their language; the agent is the script they were given.
+const RUNNERS: [&str; 4] = ["node", "bun", "deno", "tsx"];
+
+/// The agent a runner's arguments start, by the first script among them (`node --no-warnings /x/bin/pi`): a program
+/// with no extension named as an agent (how npm links one), or a script in an agent's package (`@openai/codex/bin/codex.js`,
+/// `pi-coding-agent/dist/cli.js`). A project's own `pi.js` or `amp-server.js` is never one; it is named by its file.
+fn script(args: &[String]) -> Option<String> {
+    let path = std::path::Path::new(args.iter().skip(1).find(|a| !a.starts_with('-') && *a != "run")?);
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    if path.extension().is_none() && AGENTS.contains(&stem.as_str()) {
+        return Some(stem);
+    }
+    // Inside `node_modules`, the package's folder (scope left out): `codex`, or `pi-` and more.
+    let parts: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let package = parts.iter().rposition(|p| p == "node_modules").and_then(|i| parts.get(i + 1).filter(|p| !p.starts_with('@')).or_else(|| parts.get(i + 2)));
+    let agent = |word: &str| AGENTS.iter().find(|a| word == **a || word.strip_prefix(**a).is_some_and(|r| r.starts_with('-'))).map(|a| a.to_string());
+    // Else the whole file name, which no agent has: `pi.js`, not `pi`.
+    Some(package.and_then(|p| agent(p)).unwrap_or_else(|| path.file_name().map_or(stem, |f| f.to_string_lossy().into_owned())))
+}
+
 /// Coding agents, by the name of their program. Words meant for one must never go to a shell or an editor.
-pub const AGENTS: [&str; 10] = ["claude", "codex", "gemini", "aider", "opencode", "amp", "cursor-agent", "goose", "crush", "qwen"];
+pub const AGENTS: [&str; 14] =
+    ["claude", "codex", "gemini", "agy", "opencode", "pi", "aider", "amp", "cursor-agent", "goose", "crush", "qwen", "copilot", "droid"];
 
 /// Files written as a terminal writes them when they are dropped on it: whole paths, with spaces and the like escaped, so an
 /// agent sees an image to attach rather than words. `None` when the text isn't only paths of files that are there.
@@ -726,6 +782,34 @@ mod tests {
             assert!(start.elapsed().as_secs() < 3, "saw {:?}", t.foreground());
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn agents_in_node() {
+        let a = |v: &[&str]| script(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(a(&["node", "/u/.nvm/bin/pi"]).as_deref(), Some("pi"));
+        assert_eq!(a(&["node", "--no-warnings", "/u/lib/node_modules/@openai/codex/bin/codex.js"]).as_deref(), Some("codex"));
+        assert_eq!(a(&["node", "/u/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"]).as_deref(), Some("pi"));
+        assert_eq!(a(&["node"]), None);
+        // A project's own scripts are not agents, whatever they are called.
+        assert_eq!(a(&["node", "/work/site/server.js"]).as_deref(), Some("server.js"));
+        assert_eq!(a(&["node", "/work/site/pi.js"]).as_deref(), Some("pi.js"));
+        assert_eq!(a(&["node", "/work/site/scripts/amp-server.js"]).as_deref(), Some("amp-server.js"));
+        assert_eq!(a(&["node", "/work/pi-site/node_modules/vite/bin/vite.js"]).as_deref(), Some("vite.js"));
+        // A real one, when Node is here: what a shell starts by the link's name.
+        let Some(node) = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("node")).find(|n| n.is_file())) else { return };
+        let dir = std::env::temp_dir().join(format!("mentat-node-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pi"), "setTimeout(() => {}, 5000);\n").unwrap();
+        let ctx = egui::Context::default();
+        let line = format!("exec '{}' '{}'", node.display(), dir.join("pi").display());
+        let t = Term::start(("/bin/sh".into(), vec!["-c".into(), line]), None, &ctx).unwrap();
+        let start = std::time::Instant::now();
+        while t.foreground().as_deref() != Some("pi") {
+            assert!(start.elapsed().as_secs() < 5, "saw {:?}", t.foreground());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

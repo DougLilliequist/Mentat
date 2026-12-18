@@ -16,15 +16,13 @@ const EVERY: Duration = Duration::from_secs(15);
 /// A change in a worktree that was this long without one starts a stretch of work there.
 pub const QUIET: Duration = Duration::from_secs(2 * 60);
 
-/// Source files that changed in one worktree, seen as they change.
+/// Work that starts in one worktree: its first changed source files after `QUIET`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Work {
     /// The worktree, as `root_of` would give it.
     pub tree: PathBuf,
     /// Relative, with `/`.
     pub files: Vec<String>,
-    /// Nothing changed there for `QUIET` before: someone just started.
-    pub start: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,20 +204,26 @@ pub fn watch(root: &Path, wake: impl Fn() + Send + 'static) -> Watch {
             if by_tree.is_empty() {
                 continue;
             }
+            let mut news = false;
             {
                 let mut l = out.lock().unwrap();
-                for w in l.iter_mut().filter(|w| by_tree.keys().any(|t| w.path.canonicalize().is_ok_and(|p| p == *t))) {
+                for w in l.iter_mut().filter(|w| watchers.get(&w.path).is_some_and(|(real, _)| by_tree.contains_key(real))) {
+                    news |= !w.fresh;
                     (w.changed, w.fresh) = (Some(SystemTime::now()), true);
                 }
             }
+            // Only the start of work is news; the saves after it only keep it going.
             let mut f = found.lock().unwrap();
             for (tree, files) in by_tree {
-                let start = last.get(&tree).is_none_or(|t| t.elapsed() > QUIET);
-                last.insert(tree.clone(), Instant::now());
-                f.push(Work { tree, files: files.into_iter().collect(), start });
+                if last.insert(tree.clone(), Instant::now()).is_none_or(|t| t.elapsed() > QUIET) {
+                    f.push(Work { tree, files: files.into_iter().collect() });
+                    news = true;
+                }
             }
             drop(f);
-            wake();
+            if news {
+                wake();
+            }
         }
     });
     Watch { list, work, stop }

@@ -1,7 +1,7 @@
 //! The project on disk: scans it, watches it, and hands out a fresh graph
 //! whenever something changed.
 
-use crate::lang::{Facts, Lang, Problem, analyze};
+use crate::lang::{Facts, Lang, Problem, analyze_at};
 use crate::resolve::{Config, Files, Graph, build, is_config, parse_checker};
 use notify::{RecursiveMode, Watcher};
 use rayon::prelude::*;
@@ -80,7 +80,7 @@ impl Project {
                 // Unreadable means gone between the walk and now: the next change event settles it.
                 let facts = std::fs::read(path).ok().and_then(|bytes| {
                     let src = String::from_utf8_lossy(&bytes);
-                    (!bundled(&src)).then(|| analyze(lang, &src))
+                    (!bundled(&src)).then(|| analyze_at(lang, &src, &rel))
                 });
                 progress(done.fetch_add(1, Ordering::Relaxed) + 1, total);
                 (rel, facts)
@@ -114,7 +114,7 @@ impl Project {
 /// is what lets a single sketch resolve its aliases and show what it uses from elsewhere.
 pub fn root_of(dir: &Path) -> PathBuf {
     let dir = dir.canonicalize().unwrap_or(dir.to_path_buf());
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::link::user_home();
     // A home folder kept in git is dotfiles, not a project.
     let repo = dir.ancestors().take_while(|a| Some(*a) != home.as_deref()).find(|a| a.join(".git").exists());
     repo.unwrap_or(&dir).to_path_buf()
@@ -273,6 +273,32 @@ mod tests {
             let g = p.graph();
             let events = g.edges.iter().filter(|e| e.0.2 == Wire::Event).collect::<Vec<_>>();
             println!("\n{root}: {} nodes, {} edges ({} event), parse {parsed:?}, total {:?}", g.nodes.len(), g.edges.len(), events.len(), t.elapsed());
+            let wired: std::collections::BTreeSet<&str> = g.edges.keys().flat_map(|k| [k.0.as_str(), k.1.as_str()]).collect();
+            let mut langs: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+            for (p, n) in &g.nodes {
+                let e = langs.entry(n.facts.lang.label()).or_default();
+                (e.0, e.1) = (e.0 + 1, e.1 + !wired.contains(p.as_str()) as usize);
+            }
+            println!("  {}", langs.iter().map(|(l, (n, alone))| format!("{l} {n} ({alone} without cords)")).collect::<Vec<_>>().join(", "));
+            // HTTP: what each file serves and calls, and the cords between them (MENTAT_HTTP=1 lists them all).
+            let api: Vec<_> = g.edges.iter().filter(|e| e.0.2 == Wire::Api).collect();
+            let routes: usize = g.nodes.values().map(|n| n.facts.routes.len()).sum();
+            let requests: usize = g.nodes.values().map(|n| n.facts.requests.len()).sum();
+            let services: BTreeMap<&str, usize> = g.services().into_iter().map(|(s, files)| (s, files.len())).collect();
+            println!("  http: {routes} routes, {requests} requests, {} api cords, services {services:?}", api.len());
+            if std::env::var("MENTAT_HTTP").is_ok() {
+                for (p, n) in &g.nodes {
+                    for r in &n.facts.routes {
+                        println!("    serves {p}:{} {}", r.line, r.label());
+                    }
+                    for r in &n.facts.requests {
+                        println!("    sends {p}:{} {} {:?} {}", r.line, r.method, r.host, r.path);
+                    }
+                }
+                for (k, e) in &api {
+                    println!("    api {} → {} {:?}", k.0, k.1, e.names);
+                }
+            }
             for (k, e) in events.iter().take(12) {
                 println!("  ~ {} → {} {:?}", k.0, k.1, e.names);
             }

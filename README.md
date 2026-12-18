@@ -1,7 +1,7 @@
 # Mentat
 
 A live node patch of a code base, for you and your coding agent. Every file is a device, every import a cord,
-every event a striped cord from emitter to listener. Link a project, let it bake, and the patch follows the code from then on.
+every event a striped cord from emitter to listener. Link a project, let it think it through once, and the patch follows the code from then on.
 
     cargo run --release -- ~/dgpu
     cargo run --release -- ~/dgpu/examples/flocking    # the same project, opened on one sketch
@@ -25,8 +25,12 @@ To keep it as a Claude Code skill (then `/mentat-setup`, or "set up Mentat", als
     mkdir -p ~/.claude/skills/mentat-setup
     curl -fsSL https://raw.githubusercontent.com/DougLilliequist/Mentat/main/skills/mentat-setup/SKILL.md -o ~/.claude/skills/mentat-setup/SKILL.md
 
+The first time, Mentat opens on a welcome screen: the command that gives your agent its MCP server (with this binary's path
+when `mentat` isn't on your PATH), the keys, and a button for your first project. The project menu ("Welcome and keys") shows it again.
+
 With no folder it opens the last project. The project name (top left), ⌘O or dropping a folder links another. A folder inside a
-git repository bakes the whole repository, so aliases resolve, and opens on that folder.
+git repository reads the whole repository, so aliases resolve, and opens on that folder. While the first read goes on, the
+window says what a mentat would (Thinking, Computing, Plans within plans…), one word at a time.
 
 ## Levels
 
@@ -58,7 +62,13 @@ called on. A call through a value whose type isn't written down is left out rath
 - **Emitters** at the top is a level of its own: every file that emits or listens, from every folder, side by side, with events as the
   only cords, from the emitter down to its listeners. Each file says which folder it is from. Its panel lists the listeners per event,
   and its folder takes you to the file where it lives. All, Esc, U or the breadcrumb go back to where you were.
-- **Ringed light**: the file emits. **Light red**: the file is broken (syntax error, an import that isn't there, a name that
+- **Dotted cords** are web requests: from the file that serves a route (`app.post('/api/checkout')`, a Next.js `route.ts`) to
+  each file that requests it (`fetch('/api/checkout')`). A file that calls an outside service says so in its corner:
+  `Stripe · TS 120`. Its panel lists the routes it serves, who calls them, and the services it uses.
+- **API** at the top (there when the project has any) is a level like Emitters, for the web: each outside service is a device
+  with what it is for (Stripe, payments; Auth0, auth; OpenAI, AI; or just its host), above the files that call it, and the
+  routes above the files that request them. So you can see which file takes the payments, and follow it on from there.
+- **Ringed light**: the file emits. **Light red**: the file has an error (a syntax error, an import that isn't there, a name that
   isn't exported). A red pin on top is an import that leads nowhere.
 - **Dashed ghost**: the agent plans to write this file, and dashed cords are the ones it plans. It turns solid when the file exists.
 - **Updating**: a file that exists, in the agent's plan with a note (or a component placed on it), gets a dashed outline and
@@ -124,7 +134,8 @@ Terminal (top right), ⌘J or ⌥F12 opens it next to the patch: your shell, in 
   terminal. The others go on running behind it (a hollow square); one that changed in the last 10 minutes has a filled square.
   The project name (top left) lists the same worktrees, and other projects below them.
 - **Closing the panel** hides the terminals; they go on running. Quitting Mentat ends them.
-- **The agent** is the program in front in the terminal, by its name (`claude`, `codex`, `gemini`, `aider`, `opencode`, ...). Components
+- **The agent** is the program in front in the terminal, by its name (`claude`, `codex`, `agy`, `opencode`, `pi`, `gemini`, ...; for one
+  that runs on Node, the name of its script). Components
   go only to one of those, never to a shell or an editor.
 - **Images**: ⌘V of a copied image sends Ctrl+V, so the agent takes it from the clipboard. A copied or dropped file is written as a
   terminal writes a dropped one, escaped, so the agent sees an image to attach.
@@ -162,15 +173,40 @@ The built-in checks need no setup but don't type-check. `--check` runs your own 
     mentat --check 'npx svelte-check --output machine'
     mentat --check 'npx tsc --noEmit'
 
+## Live updates
+
+Two layers, and the first needs nothing:
+
+1. **The disk.** Mentat watches the project's files. Whoever saves (an agent in any terminal, your editor, a `git pull`), the patch
+   changes with it: new files are born, removed ones go, cords rewire, files with errors turn red. With Follow on (L), the view goes to
+   what changed, and to another worktree of the project when work starts there.
+2. **The agent.** With the MCP server registered, the agent can say what it is doing before it is on disk: `mark` a file as working
+   (its outline moves), `plan` files it is about to write (ghosts that turn solid when they land), `focus` the view while it explains,
+   and read with `look` what you selected or asked for. Register it once, start the agent in the project, and keep Mentat open on it:
+
 ## Agents (MCP)
 
-    claude mcp add -s user mentat -- mentat mcp
+Any agent that speaks MCP works: Mentat is a stdio server, `mentat mcp`. Register it once (the welcome screen has these, with the
+path of your binary when `mentat` isn't on the PATH, and a square on the agents that have it already):
+
+| Agent | |
+|---|---|
+| Claude Code | `claude mcp add -s user mentat -- mentat mcp` |
+| Codex | `codex mcp add mentat -- mentat mcp` |
+| Antigravity | `agy mcp add mentat mentat mcp` |
+| OpenCode | `opencode mcp add --global mentat -- mentat mcp` |
+| Gemini CLI | `gemini mcp add -s user mentat mentat mcp` |
+| Pi (0.99 on) | `~/.pi/agent/mcp.json`, then `/reload` |
+| Cursor | `~/.cursor/mcp.json` |
+| Other | its MCP config |
+
+For a file: `{ "mcpServers": { "mentat": { "command": "mentat", "args": ["mcp"] } } }`, next to the servers already in it.
 
 The server uses the folder the agent runs in. The reading tools work with no window open.
 
 | reads | shows |
 |---|---|
-| `overview` size, hubs, emitters, what's broken | `open` the window |
+| `overview` size, hubs, emitters, errors | `open` the window |
 | `inspect` one file's relationships | `focus` enter a folder, frame files, or open code at a line |
 | `impact` everything that depends on a file | `mark` a file working / review / done / note (done goes away after 10 seconds) |
 | `trace` how two files connect | `plan` ghosts for files about to be written |
@@ -188,7 +224,20 @@ Mentat is MIT licensed (`LICENSE`). It ships Geist Mono and Host Grotesk under t
 
 ## Limits
 
-- Reads JS, TS, Svelte (scripts, not templates), Rust, Python, and shaders (WGSL, GLSL, HLSL, Metal: includes and brackets only).
+- Reads JS, TS, Svelte (scripts, not templates), Rust, Python, Go, C, C++, CUDA, C#, Java, Kotlin, Scala, Swift, PHP, Ruby,
+  GDScript and Godot scenes, Verse, assembly (includes and global symbols), and shaders (WGSL, GLSL, HLSL, Metal: includes and
+  brackets only). Nothing to install: the grammars are built in.
+- Go wires by package (go.mod), C and C++ by `#include` (next to the file, then `include`, `src` and `lib` above it), and the typed
+  languages (C#, Java, Kotlin, Scala, Swift, PHP, Ruby, GDScript, Verse) by the types a file names and the files that declare them.
+  Godot's `res://` starts at `project.godot`. No build system is read: a path set only in a Makefile or CMake is not seen.
+- Syntax errors are red in every language with a grammar, except C, C++, CUDA, Swift and Kotlin, whose grammars misread valid code
+  (macros, newer syntax). Function levels are JS, TS and Rust only.
 - Events pair by name (`emit('x')` with `on('x')`), narrowed by where the listener's object was imported from. Names built at
   runtime, Rust channels and callback props aren't seen.
-- The agent link uses a Unix socket in `~/.mentat`, so on Windows the window and the reading tools work but not the showing ones.
+- Web requests pair by path and method (`/api/users/42` with `/users/:id`, also under a prefix set in another file), only where
+  one or two files fit best. Servers: Express, Hono, Fastify, Koa, Next.js, SvelteKit, Nuxt, FastAPI, Flask, Go's
+  `net/http`, chi, gin and echo, Spring, JAX-RS, ASP.NET, Laravel, Slim, Sinatra, Rails `resources`, actix and axum. Clients:
+  `fetch`, axios, ky, got, `requests`, httpx, aiohttp, Go's `http`, `HttpClient`, `RestTemplate`, reqwest. A URL put together
+  at runtime from parts the file doesn't name is not seen. Services are known by about 50 libraries and hosts (`http::KNOWN`);
+  any other host is shown by its name.
+- The agent link is a Unix socket in `~/.mentat`; on Windows a port on 127.0.0.1, with a key in `~/.mentat` that each command carries.

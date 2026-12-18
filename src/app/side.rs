@@ -125,6 +125,7 @@ pub struct Desk {
     /// What came in meanwhile.
     pub fresh: Option<Arc<Graph>>,
     baking: Option<(usize, usize)>,
+    thinking_from: Option<f64>,
     whole: Arc<Graph>,
     graph: Arc<Graph>,
     hidden: BTreeSet<String>,
@@ -159,6 +160,7 @@ impl App {
         swap(&mut self.updates, &mut d.updates);
         swap(&mut self.fresh, &mut d.fresh);
         swap(&mut self.baking, &mut d.baking);
+        swap(&mut self.thinking_from, &mut d.thinking_from);
         swap(&mut self.whole, &mut d.whole);
         swap(&mut self.graph, &mut d.graph);
         swap(&mut self.hidden, &mut d.hidden);
@@ -410,7 +412,7 @@ impl App {
     /// dragged; then it waits. Only the start of work: going back to your own worktree, you stay there.
     pub(super) fn take_work(&mut self, view: Rect, now: f64, ctx: &egui::Context) {
         let news = self.worktrees.as_ref().map(|w| std::mem::take(&mut *w.work.lock().unwrap())).unwrap_or_default();
-        for w in news.into_iter().filter(|w| w.start && self.root.as_ref() != Some(&w.tree)) {
+        for w in news.into_iter().filter(|w| self.root.as_ref() != Some(&w.tree)) {
             self.waiting = Some(w);
         }
         if !self.follow {
@@ -420,11 +422,7 @@ impl App {
             return;
         }
         let Some(w) = self.waiting.take().filter(|w| self.root.as_ref() != Some(&w.tree)) else { return };
-        let mut level = crate::resolve::parent(&w.files[0]);
-        while !w.files.iter().all(|f| crate::tree::within(level, f)) {
-            level = crate::resolve::parent(level);
-        }
-        let level = level.to_string();
+        let level = crate::tree::common_dir(&w.files).to_string();
         let name = w.tree.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.open_project(w.tree, level, Some((view, now)), ctx);
         self.due = w.files;

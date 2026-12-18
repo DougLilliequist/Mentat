@@ -3,7 +3,7 @@
 
 use crate::resolve::Graph;
 use eframe::egui::{Pos2, Rect, Vec2, vec2};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub struct Region {
     /// "" for the project itself.
@@ -11,6 +11,8 @@ pub struct Region {
     pub rect: Rect,
     /// 0 for the project, 1 for its folders, and so on.
     pub depth: usize,
+    /// It has folders in it, not only files.
+    pub holds: bool,
 }
 
 pub struct Building {
@@ -24,6 +26,8 @@ pub struct Terrain {
     pub regions: Vec<Region>,
     pub buildings: Vec<Building>,
     pub bounds: Rect,
+    /// Where each region and building is, by path.
+    at: HashMap<String, Rect>,
 }
 
 const GAP: f32 = 10.0;
@@ -75,9 +79,11 @@ pub fn lay(g: &Graph) -> Terrain {
     }
     // Wide, as a map is.
     let block = pack(&root, 2.4);
-    let mut t = Terrain { bounds: Rect::from_min_size(Pos2::ZERO, block.size), regions: vec![], buildings: vec![] };
-    t.regions.push(Region { path: String::new(), rect: t.bounds, depth: 0 });
+    let mut t = Terrain { bounds: Rect::from_min_size(Pos2::ZERO, block.size), regions: vec![], buildings: vec![], at: HashMap::new() };
+    t.regions.push(Region { path: String::new(), rect: t.bounds, depth: 0, holds: !root.dirs.is_empty() });
     place(&block, Pos2::ZERO, 1, g, &mut t);
+    let regions = t.regions.iter().map(|r| (r.path.clone(), r.rect));
+    t.at = regions.chain(t.buildings.iter().map(|b| (b.path.clone(), b.rect))).collect();
     t
 }
 
@@ -122,7 +128,8 @@ fn place(b: &Block, at: Pos2, depth: usize, g: &Graph, t: &mut Terrain) {
         match i {
             Item::File(p, s) => t.buildings.push(Building { path: p.clone(), rect: Rect::from_min_size(min, Vec2::splat(*s)), broken: !g.nodes[p].problems.is_empty() }),
             Item::Dir(p, inner) => {
-                t.regions.push(Region { path: p.clone(), rect: Rect::from_min_size(min, inner.size), depth });
+                let holds = inner.items.iter().any(|(_, i)| matches!(i, Item::Dir(..)));
+                t.regions.push(Region { path: p.clone(), rect: Rect::from_min_size(min, inner.size), depth, holds });
                 place(inner, min, depth + 1, g, t);
             }
         }
@@ -140,7 +147,7 @@ impl Terrain {
     }
 
     pub fn rect_of(&self, path: &str) -> Option<Rect> {
-        self.regions.iter().find(|r| r.path == path).map(|r| r.rect).or_else(|| self.buildings.iter().find(|b| b.path == path).map(|b| b.rect))
+        self.at.get(path).copied()
     }
 }
 

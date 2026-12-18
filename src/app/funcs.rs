@@ -14,16 +14,16 @@ pub struct Calls {
 impl App {
     /// A file with functions has a level of its own.
     pub(super) fn has_level(&self, p: &str) -> bool {
-        if p == EVENTS {
-            return self.has_events();
+        if super::events::apart(p) {
+            return !super::events::ends(&self.graph, p).is_empty();
         }
         self.graph.nodes.get(p).is_some_and(|n| !n.facts.funcs.is_empty())
     }
 
     /// Reads the calls of the file on screen again, or lets them go on a folder's level.
     pub(super) fn read_calls(&mut self) {
-        if self.level == EVENTS && self.has_events() {
-            let graph = Arc::new(super::events::level(&self.graph));
+        if super::events::apart(&self.level) && self.has_level(&self.level) {
+            let graph = Arc::new(super::events::level_of(&self.graph, &self.level));
             let tree = Tree::new(graph.nodes.keys());
             self.calls = Some(Calls { graph, tree, owner: None });
             return;
@@ -42,7 +42,7 @@ impl App {
     /// The level above: a file's folder, or the folder's own.
     pub(super) fn level_up(&self) -> Option<String> {
         match self.calls {
-            Some(_) if self.level == EVENTS => Some(self.events_from.clone()),
+            Some(_) if super::events::apart(&self.level) => Some(self.events_from.clone()),
             Some(_) => Some(self.tree.settle(parent(&self.level))),
             None => self.tree.up(&self.level),
         }

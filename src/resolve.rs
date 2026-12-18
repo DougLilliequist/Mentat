@@ -14,6 +14,8 @@ pub type Files = BTreeMap<String, Arc<Facts>>;
 pub enum Wire {
     Import,
     Event,
+    /// An HTTP request to one of the project's own routes, from the file that serves it to the one that sends it.
+    Api,
 }
 
 #[derive(Clone, Debug)]
@@ -52,7 +54,7 @@ impl Graph {
         g
     }
 
-    fn wire(&mut self, from: &str, to: &str, kind: Wire, names: &[String]) -> Option<&mut EdgeInfo> {
+    pub(crate) fn wire(&mut self, from: &str, to: &str, kind: Wire, names: &[String]) -> Option<&mut EdgeInfo> {
         if from == to {
             return None;
         }
@@ -63,6 +65,17 @@ impl Graph {
             }
         }
         Some(e)
+    }
+
+    /// The outside services the files call, each with the files that call it and how.
+    pub fn services(&self) -> BTreeMap<&str, Vec<(&str, &Vec<String>)>> {
+        let mut out: BTreeMap<&str, Vec<(&str, &Vec<String>)>> = BTreeMap::new();
+        for (p, n) in &self.nodes {
+            for (name, how) in &n.facts.services {
+                out.entry(name).or_default().push((p, how));
+            }
+        }
+        out
     }
 
     /// Edges that leave `path`, with the files that consume it.
@@ -108,7 +121,7 @@ pub fn file_name(p: &str) -> &str {
     p.rsplit('/').next().unwrap_or(p)
 }
 
-fn join(dir: &str, rel: &str) -> Option<String> {
+pub fn join(dir: &str, rel: &str) -> Option<String> {
     let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
     for s in rel.split('/') {
         match s {
@@ -148,10 +161,14 @@ pub struct Config {
     packages: BTreeMap<String, (String, Vec<String>)>,
     /// Cargo package name → directory.
     crates: BTreeMap<String, String>,
+    /// go.mod's directory → its module path.
+    pub(crate) go_mods: BTreeMap<String, String>,
+    /// Folders with a `project.godot`, where `res://` starts.
+    pub(crate) godot_roots: BTreeSet<String>,
 }
 
 pub fn is_config(name: &str) -> bool {
-    matches!(name, "tsconfig.json" | "jsconfig.json" | "package.json" | "Cargo.toml")
+    matches!(name, "tsconfig.json" | "jsconfig.json" | "package.json" | "Cargo.toml" | "go.mod" | "project.godot")
         || name.starts_with("vite.config.")
         || name.starts_with("svelte.config.")
 }
@@ -182,6 +199,16 @@ impl Config {
                 }
                 entries.extend(["src/index", "index", "src/main"].map(str::to_string));
                 self.packages.insert(name.into(), (dir.into(), entries));
+            }
+            "project.godot" => {
+                self.godot_roots.insert(dir.into());
+            }
+            "go.mod" => {
+                // `module example.com/app // import "…"`: the path, without a comment after it.
+                let module = text.lines().find_map(|l| l.trim().strip_prefix("module ")).and_then(|m| m.split("//").next()?.split_whitespace().next()).map(|m| m.trim_matches('"').to_string());
+                if let Some(m) = module.filter(|m| !m.is_empty()) {
+                    self.go_mods.insert(dir.into(), m);
+                }
             }
             "Cargo.toml" => {
                 let package = text.split("[package]").nth(1).unwrap_or("");
@@ -499,7 +526,7 @@ pub fn build(root: &Path, files: &Files, cfg: &Config, checks: &BTreeMap<String,
     }
     let mut r = Resolver { root, files, cfg, on_disk: HashMap::new() };
     let mods = RustMods::build(files, cfg);
-    let mut bad: Vec<(String, Problem, Option<String>)> = vec![];
+    let mut bad: crate::compiled::Bad = vec![];
     for (file, line, name) in &mods.missing {
         bad.push((file.clone(), Problem { line: *line, msg: format!("no file for `mod {name}`") }, Some(name.clone())));
     }
@@ -510,6 +537,8 @@ pub fn build(root: &Path, files: &Files, cfg: &Config, checks: &BTreeMap<String,
         for i in &f.imports {
             let miss = || Problem { line: i.line, msg: format!("can't find `{}`", i.spec) };
             match f.lang {
+                // Includes, packages and usings wait for the whole project (`compiled::wire`).
+                _ if matches!(i.kind, ImportKind::Include | ImportKind::SystemInclude | ImportKind::Package | ImportKind::Using) => {}
                 Lang::Rust if i.kind == ImportKind::Asset => {
                     let to = join(parent(p), &i.spec).unwrap_or_default();
                     if files.contains_key(&to) {
@@ -582,6 +611,8 @@ pub fn build(root: &Path, files: &Files, cfg: &Config, checks: &BTreeMap<String,
         }
     }
 
+    crate::compiled::wire(&mut g, files, cfg, root, &mut bad);
+
     let mut emitters: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (p, f) in files {
         for e in &f.emits {
@@ -610,6 +641,27 @@ pub fn build(root: &Path, files: &Files, cfg: &Config, checks: &BTreeMap<String,
                     for from in all {
                         g.wire(from, p, Wire::Event, names);
                     }
+                }
+            }
+        }
+    }
+
+    // Requests to the project's own routes. Only a clear answer counts: the best fit, in one or two files.
+    let served: Vec<(&str, &Vec<crate::http::Route>)> = files.iter().map(|(p, f)| (p.as_str(), &f.routes)).filter(|s| !s.1.is_empty()).collect();
+    for (p, f) in files {
+        for req in f.requests.iter().filter(|r| r.host.is_none()) {
+            let (mut best, mut to) = (0, vec![]);
+            for (file, routes) in &served {
+                let fit = routes.iter().filter_map(|r| crate::http::fits(req, r)).max().unwrap_or(0);
+                if fit > best {
+                    (best, to) = (fit, vec![*file]);
+                } else if fit == best && fit > 0 {
+                    to.push(*file);
+                }
+            }
+            if (best == 2 && to.len() <= 2) || (best == 1 && to.len() == 1) {
+                for from in to {
+                    g.wire(from, p, Wire::Api, &[req.label()]);
                 }
             }
         }
@@ -791,6 +843,62 @@ mod tests {
         }
         assert_eq!(g.nodes["app/src/main.rs"].problems[0].msg, "no file for `mod gone`");
         assert_eq!(g.nodes["py/main.py"].problems.len(), 1);
+    }
+
+    #[test]
+    fn compiled_languages() {
+        let g = graph(
+            &[
+                ("app/main.go", "package main\nimport (\n\"example.com/app/util\"\n\"example.com/app/gone\"\n\"github.com/x/y\"\n)\nfunc main() { util.Clean(); helper() }"),
+                ("app/help.go", "package main\nfunc helper() {}"),
+                ("util/clean.go", "package util\nfunc Clean() {}"),
+                ("util/other.go", "package util\nfunc Other() {}"),
+                ("src/a.c", "#include \"a.h\"\n#include \"lib/b.h\"\n#include <stdio.h>\nint main() { return 0; }"),
+                ("src/a.h", "int f(void);"),
+                ("include/lib/b.h", "int g(void);"),
+                ("third/libc/stdio.h", "int printf(const char *, ...);"),
+                ("Models/User.cs", "namespace App.Models { public class User {} }"),
+                ("Thing.cs", "namespace App;\npublic class Thing {}"),
+                ("Services/Svc.cs", "using App.Models;\nnamespace App.Services;\nclass Svc { User u; Thing t; }"),
+                ("com/x/A.java", "package com.x;\npublic class A {}"),
+                ("com/x/C.java", "package com.x;\nclass C { A a; }"),
+                ("com/y/B.java", "package com.y;\nimport com.x.A;\nclass B { A a; }"),
+            ],
+            &[("go.mod", "module example.com/app // import \"example.com/app\"\n\ngo 1.22\n")],
+        );
+        assert!(has(&g, "util/clean.go", "app/main.go", Wire::Import) && !has(&g, "util/other.go", "app/main.go", Wire::Import));
+        assert!(has(&g, "app/help.go", "app/main.go", Wire::Import), "a package's files see each other");
+        let red: Vec<&str> = g.nodes["app/main.go"].problems.iter().map(|p| p.msg.as_str()).collect();
+        assert_eq!(red, ["can't find package `example.com/app/gone`"], "its own module's, not an outside one");
+        assert!(has(&g, "src/a.h", "src/a.c", Wire::Import) && has(&g, "include/lib/b.h", "src/a.c", Wire::Import));
+        assert!(!has(&g, "third/libc/stdio.h", "src/a.c", Wire::Import), "<stdio.h> is the system's, not any file of that name");
+        assert!(has(&g, "Models/User.cs", "Services/Svc.cs", Wire::Import) && has(&g, "Thing.cs", "Services/Svc.cs", Wire::Import));
+        assert!(has(&g, "com/x/A.java", "com/y/B.java", Wire::Import) && has(&g, "com/x/A.java", "com/x/C.java", Wire::Import));
+        assert!(g.nodes.values().all(|n| n.problems.is_empty() || n.facts.lang == Lang::Go), "no red in C, C# or Java");
+
+        let g = graph(
+            &[
+                ("src/Models/User.php", "<?php\nnamespace App\\Models;\nclass User {}"),
+                ("src/Http/Ctrl.php", "<?php\nnamespace App\\Http;\nuse App\\Models\\User;\nrequire __DIR__ . '/../helpers.php';\nclass Ctrl { function f(User $u) {} }"),
+                ("src/helpers.php", "<?php\nfunction h() {}"),
+                ("lib/shop.rb", "require 'shop/cart'\nrequire_relative 'shop/price'\nmodule Shop; end"),
+                ("lib/shop/cart.rb", "class Cart; def total; Price.new; end; end"),
+                ("lib/shop/price.rb", "class Price; end"),
+                ("a/Util.kt", "package a\nfun helper() = 1"),
+                ("b/Main.kt", "package b\nimport a.helper\nfun main() { helper() }"),
+                ("Sources/Net/Session.swift", "final class Session {}"),
+                ("Sources/Net/Request.swift", "struct Request { let s: Session }"),
+                ("x/A.scala", "package x\nclass A"),
+                ("y/B.scala", "package y\nimport x.{A, Other}\nclass B(a: A)"),
+            ],
+            &[],
+        );
+        assert!(has(&g, "src/Models/User.php", "src/Http/Ctrl.php", Wire::Import) && has(&g, "src/helpers.php", "src/Http/Ctrl.php", Wire::Import));
+        assert!(has(&g, "lib/shop/cart.rb", "lib/shop.rb", Wire::Import) && has(&g, "lib/shop/price.rb", "lib/shop.rb", Wire::Import));
+        assert!(has(&g, "lib/shop/price.rb", "lib/shop/cart.rb", Wire::Import), "a Ruby constant from the file that declares it");
+        assert!(has(&g, "a/Util.kt", "b/Main.kt", Wire::Import) && has(&g, "Sources/Net/Session.swift", "Sources/Net/Request.swift", Wire::Import));
+        assert!(has(&g, "x/A.scala", "y/B.scala", Wire::Import));
+        assert!(g.nodes.values().all(|n| n.problems.is_empty()), "{:?}", g.nodes.iter().filter(|n| !n.1.problems.is_empty()).map(|n| (n.0, &n.1.problems)).collect::<Vec<_>>());
     }
 
     #[test]
