@@ -12,6 +12,19 @@ Ready-made builds for macOS (Apple silicon and Intel), Windows and Linux are on 
 run `xattr -d com.apple.quarantine mentat` once, or right-click it and choose Open. Every push to `main` also builds them, as artifacts of
 the [build workflow](https://github.com/DougLilliequist/Mentat/actions); a tag like `v0.2.0` makes a release of them.
 
+### Set up with a coding agent
+
+Paste this into Claude Code, or another coding agent that can run commands:
+
+> Set up Mentat for me. Read https://raw.githubusercontent.com/DougLilliequist/Mentat/main/skills/mentat-setup/SKILL.md and follow it:
+> install the `mentat` binary for this machine, register its MCP server with you, check that both work, and open Mentat on the project
+> I name. Ask me before you install Rust or change my PATH or shell profile.
+
+To keep it as a Claude Code skill (then `/mentat-setup`, or "set up Mentat", also updates it later):
+
+    mkdir -p ~/.claude/skills/mentat-setup
+    curl -fsSL https://raw.githubusercontent.com/DougLilliequist/Mentat/main/skills/mentat-setup/SKILL.md -o ~/.claude/skills/mentat-setup/SKILL.md
+
 With no folder it opens the last project. The project name (top left), ⌘O or dropping a folder links another. A folder inside a
 git repository bakes the whole repository, so aliases resolve, and opens on that folder.
 
@@ -36,6 +49,8 @@ by folder beyond that. A folder that does both stands there once, on the side wi
   isn't exported). A red pin on top is an import that leads nowhere.
 - **Dashed ghost**: the agent plans to write this file, and dashed cords are the ones it plans. It turns solid when the file exists.
 - **Cords** are 2 points wide at every zoom.
+- **Worktrees** of the project follow its name in the header, the ones changed in the last 10 minutes first, with a square.
+  An agent often works in a worktree of its own; a click opens it on the same folder.
 - **Hollow devices** above and below a folder's own are files from elsewhere: above what it uses, below what uses it. They show
   their folder under the name, and a line with a label keeps them apart from the folder's own files.
 - **A quiet cord back up**: two folders that use each other. The cord against the flow is dimmer until you point at it, and is

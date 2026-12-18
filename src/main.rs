@@ -15,6 +15,7 @@ mod scene;
 mod term;
 mod tree;
 mod verify;
+mod worktree;
 
 use eframe::egui;
 use std::path::PathBuf;

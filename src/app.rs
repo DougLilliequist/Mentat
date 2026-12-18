@@ -278,6 +278,8 @@ pub struct App {
     server: Option<Server>,
     check: Option<String>,
     root: Option<PathBuf>,
+    /// The other worktrees of the repository on screen.
+    worktrees: Option<crate::worktree::Watch>,
     updates: Option<Receiver<Update>>,
     /// A graph that came in while this project was out of sight.
     fresh: Option<Arc<Graph>>,
@@ -412,6 +414,7 @@ impl App {
             server: None,
             check,
             root: None,
+            worktrees: None,
             updates: None,
             fresh: None,
             baking: None,
@@ -500,6 +503,12 @@ impl App {
 
     /// `at` is the view and the time, when there is a patch to move on already.
     fn open_project(&mut self, root: PathBuf, level: String, at: Option<(Rect, f64)>, ctx: &egui::Context) {
+        // One watch serves every worktree of a repository.
+        let known = self.worktrees.as_ref().is_some_and(|w| w.list.lock().unwrap().iter().any(|t| t.path == root));
+        if !known {
+            let wake = ctx.clone();
+            self.worktrees = Some(crate::worktree::watch(&root, move || wake.request_repaint()));
+        }
         if self.show_project(Some(root.clone())) {
             match at {
                 _ if self.baking.is_some() => self.level = level,
@@ -1562,6 +1571,81 @@ impl App {
         }
     }
 
+    /// The other worktrees of this repository, after its name: the ones that just changed first, with a square.
+    /// A click opens one on the same folder, when it has it. Returns where the strip ends.
+    fn worktree_strip(&mut self, ui: &mut egui::Ui, name: Rect, end: f32, mid: f32, p: &Palette, ctx: &egui::Context) -> Rect {
+        let Some(root) = self.root.clone() else { return name };
+        let mut all = self.worktrees.as_ref().map(|w| w.list.lock().unwrap().clone()).unwrap_or_default();
+        let Some(main) = all.first().map(|w| w.path.clone()) else { return name };
+        if !all.iter().any(|w| w.path == root) {
+            return name;
+        }
+        all.retain(|w| w.path != root);
+        all.sort_by_key(|w| (!w.fresh, std::cmp::Reverse(w.changed)));
+        let paint = ui.painter().clone();
+        let age = |w: &crate::worktree::Worktree| {
+            let s = w.changed.and_then(|c| c.elapsed().ok()).map_or(u64::MAX, |d| d.as_secs());
+            match s {
+                u64::MAX => "no files".to_string(),
+                0..60 => "changed just now".to_string(),
+                60..3600 => format!("changed {} min ago", s / 60),
+                3600..86400 => format!("changed {} h ago", s / 3600),
+                _ => format!("changed {} days ago", s / 86400),
+            }
+        };
+        let tip = |w: &crate::worktree::Worktree| format!("{}\n{}\n{}", w.branch.as_deref().unwrap_or("detached"), age(w), w.path.display());
+        let mut x = name.right() + 16.0;
+        let mut go = None;
+        let mut shown = 0;
+        for (k, w) in all.iter().enumerate() {
+            let text = w.short(&main);
+            let g = paint.layout_no_wrap(text, mono(11.0), Color32::PLACEHOLDER);
+            let mark = if w.fresh { 9.0 } else { 0.0 };
+            // Room for this one, and for the "+n" after it if more follow.
+            let need = mark + g.size().x + if k + 1 < all.len() { 40.0 } else { 0.0 };
+            if x + need > end {
+                break;
+            }
+            let r = Align2::LEFT_CENTER.anchor_size(pos2(x + mark, mid + 1.0), g.size());
+            let res = ui.interact(r.expand2(vec2(5.0 + mark, 8.0)), ui.id().with(("worktree", k)), Sense::click());
+            let label = w.short(&main);
+            res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, &label));
+            let color = if res.hovered() { p.fg } else { p.mute };
+            if w.fresh {
+                paint.rect_filled(Rect::from_center_size(pos2(x + 2.5, r.center().y), Vec2::splat(5.0)), CornerRadius::ZERO, p.fg);
+            }
+            paint.galley_with_override_text_color(r.min, g, color);
+            if res.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip(w)).clicked() {
+                go = Some(w.path.clone());
+            }
+            x = r.right() + 14.0;
+            shown += 1;
+        }
+        if shown < all.len() {
+            let more = format!("+{}", all.len() - shown);
+            let g = paint.layout_no_wrap(more, mono(11.0), Color32::PLACEHOLDER);
+            let r = Align2::LEFT_CENTER.anchor_size(pos2(x, mid + 1.0), g.size());
+            let res = ui.interact(r.expand2(vec2(5.0, 8.0)), ui.id().with("worktrees"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            paint.galley_with_override_text_color(r.min, g, if res.hovered() { p.fg } else { p.mute });
+            egui::Popup::menu(&res).show(|ui| {
+                for w in &all[shown..] {
+                    let label = format!("{}{}", if w.fresh { "■ " } else { "" }, w.short(&main));
+                    if ui.button(label).on_hover_text(tip(w)).clicked() {
+                        go = Some(w.path.clone());
+                    }
+                }
+            });
+            x = r.right();
+        }
+        if let Some(path) = go {
+            // The same folder, if this worktree has it; else its top.
+            let level = if path.join(&self.level).is_dir() { self.level.clone() } else { String::new() };
+            self.pin();
+            self.open_project(path, level, None, ctx);
+        }
+        Rect::from_min_max(name.min, pos2(x.max(name.right()), name.bottom()))
+    }
+
     /// Lines between the folder and what stands around it from elsewhere: height, from, to, and what is beyond.
     fn borders(&self) -> Vec<(f32, f32, f32, &'static str)> {
         let band = |place: Place| self.scene.nodes.iter().filter(|n| n.alive() && n.place == place).map(|n| n.home).reduce(|a, b| a.union(b));
@@ -1701,6 +1785,7 @@ impl App {
         if let Some(d) = go {
             self.link(&d, &ctx);
         }
+        let r = self.worktree_strip(ui, r, (view.left() + view.width() * 0.25 - 40.0).max(r.right() + 140.0), mid, p, &ctx);
 
         // Counts are for the whole project, so a fault three levels down still shows up here.
         let files = self.graph.nodes.len();
@@ -2135,6 +2220,7 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
     use std::time::{Duration, Instant};
 
     const SIZE: Vec2 = vec2(1480.0, 920.0);
@@ -2756,6 +2842,42 @@ exec cat"#;
         assert_eq!(here(h.state()).0, "one");
         drop(h);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A sibling worktree that just changed shows after the name, marked; a click opens it on the same folder.
+    #[test]
+    fn worktrees() {
+        let base = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-worktrees-{}", std::process::id()));
+        let main = base.join("proj");
+        std::fs::create_dir_all(main.join("lib")).unwrap();
+        std::fs::write(main.join("lib/a.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(main.join("lib/b.js"), "import { a } from './a.js';\nexport const b = a;\n").unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output();
+            assert!(ok.is_ok_and(|o| o.status.success()), "git {args:?}");
+        };
+        git(&main, &["init", "-q", "-b", "main"]);
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-qm", "one"]);
+        git(&main, &["worktree", "add", "-q", "-b", "side", "../proj-side"]);
+        let side = base.join("proj-side");
+        git(&side, &["mv", "lib/b.js", "b.js"]);
+
+        let mut h = window(&main.join("lib"));
+        until(&mut h, "bake", |a| !a.scene.nodes.is_empty());
+        until(&mut h, "the list", |a| a.worktrees.as_ref().is_some_and(|w| w.list.lock().unwrap().len() == 2));
+        h.run_steps(5);
+        h.get_by_label("side").click();
+        until(&mut h, "the other worktree", |a| a.root.as_deref() == Some(side.as_path()) && a.baking.is_none() && !a.scene.nodes.is_empty());
+        assert_eq!(h.state().level, "lib", "the same folder");
+        assert!(h.state().graph.nodes.contains_key("b.js") && !h.state().graph.nodes.contains_key("lib/b.js"), "the moved file is where it went");
+        h.run_steps(5);
+        shot(&mut h, "worktrees");
+        // And back: the first one is in the strip now.
+        h.get_by_label("proj").click();
+        until(&mut h, "back", |a| a.root.as_deref() == Some(main.as_path()));
+        drop(h);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// Two folders that use each other: the cord against the flow is quiet, and says which file it is for.

@@ -58,7 +58,7 @@ jobs:
       - name: Tests without a window
         if: runner.os != 'Windows' && matrix.target != 'x86_64-apple-darwin'
         run: |
-          cargo test --release --locked --target ${{ matrix.target }} -- lang:: resolve:: layout:: route:: tree:: find:: mcp:: project:: herdr:: term:: app::hand::
+          cargo test --release --locked --target ${{ matrix.target }} -- lang:: resolve:: layout:: route:: tree:: find:: mcp:: project:: herdr:: term:: app::hand:: worktree::
       - name: Package
         shell: bash
         run: |

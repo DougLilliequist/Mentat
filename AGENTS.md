@@ -7,6 +7,8 @@ Mentat draws a code base as a live node patch (eframe 0.36 for window, text and 
 - `find.rs` searches text, file names and declarations. `app/search.rs` IntelliJ's keys, the find bar and the list. Longer key combinations are checked first, since egui lets shorter ones match them.
 - `term.rs` a terminal (alacritty_terminal) drawn by egui. `herdr.rs` which agent the person is with, and where it works; it only reads. `app/side.rs` the panel, and the projects kept ready behind it. Nothing of this may run or read before the terminal is opened: Mentat has to work for people without agents.
 - `app/hand.rs` devices moved by hand, on the grid (`layout::GRID`), kept per level. `app/wish.rs` components asked for with a right-click; only `hand_over` presses Enter in the terminal.
+- `worktree.rs` the other git worktrees of the project, for the header: a thread reads `git worktree list` and file times every
+  15 s, and wakes the window only when what the header shows changes.
 - `link.rs` the socket between window and agent. `mcp.rs` the stdio server; it analyses the project itself and only sends visual commands over the socket.
 
 ## Checks
