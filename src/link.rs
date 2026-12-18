@@ -42,6 +42,8 @@ pub struct Mark {
     pub text: String,
     /// When the window first showed it.
     pub since: Option<f64>,
+    /// Put there by the window for a planned change to a file that exists; it ends when the file is written.
+    pub updating: bool,
 }
 
 /// A file the agent means to write, or wires it means to add to one that exists.
@@ -112,7 +114,7 @@ impl Shared {
                 let path = str_of(&cmd["path"]);
                 match MarkState::parse(cmd["state"].as_str().unwrap_or("")) {
                     Some(state) => {
-                        s.marks.insert(path, Mark { state, text: str_of(&cmd["text"]), since: None });
+                        s.marks.insert(path, Mark { state, text: str_of(&cmd["text"]), since: None, updating: false });
                     }
                     None => {
                         s.marks.remove(&path);
@@ -138,7 +140,8 @@ impl Shared {
                 };
                 let id = s.wishes.remove(k).id;
                 let path = Some(str_of(&cmd["path"])).filter(|p| !p.is_empty());
-                if let Some(p) = path.as_ref().filter(|_| cmd["fresh"] == true) {
+                // New or not, it's planned: a ghost until written, or a file that shows it is being updated.
+                if let Some(p) = path.as_ref().filter(|_| cmd["fresh"] == true || !str_of(&cmd["note"]).is_empty()) {
                     let n = s.plan.entry(p.clone()).or_default();
                     (n.note, n.uses) = (str_of(&cmd["note"]), list(&cmd["uses"]));
                     s.plan_version += 1;

@@ -497,7 +497,6 @@ impl App {
         let root = root_of(dir);
         let dir = dir.canonicalize().unwrap_or(dir.to_path_buf());
         let level = dir.strip_prefix(&root).map(|l| l.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-        self.pin();
         self.open_project(root, level, None, ctx);
     }
 
@@ -523,8 +522,11 @@ impl App {
             return;
         }
         self.level = level;
-        self.projects.retain(|p| *p != root);
-        self.projects.insert(0, root.clone());
+        let side_tree = self.worktrees.as_ref().is_some_and(|w| w.list.lock().unwrap().iter().skip(1).any(|t| t.path == root));
+        if !side_tree {
+            self.projects.retain(|p| *p != root);
+            self.projects.insert(0, root.clone());
+        }
         self.projects.truncate(12);
         #[cfg(not(test))]
         {
@@ -575,6 +577,16 @@ impl App {
             }
             self.rebuild(view, now, first);
             let news = if first { vec![] } else { changes(&before, &self.graph) };
+            // A planned file that arrived is done with the plan: from now on a change to it is an update like any other.
+            {
+                let mut s = self.shared.lock();
+                for c in &news {
+                    if let Change::Added(p) = c {
+                        s.plan.remove(p);
+                    }
+                }
+            }
+            self.mark_updates(&before);
             let mut edited = vec![];
             for c in news {
                 let (verb, path) = match c {
@@ -587,6 +599,9 @@ impl App {
                 // Whichever device the file is in blinks, on any level.
                 if let Some(i) = self.scene.device_of(&path) {
                     self.scene.nodes[i].touched = now;
+                }
+                if verb != "removed" {
+                    self.updated(&path);
                 }
                 if verb == "new" {
                     self.new_file(&path);
@@ -613,6 +628,30 @@ impl App {
         }
         self.land(now);
         self.log.retain(|l| now - l.0 < 8.0);
+    }
+
+    /// A file that exists and is in the plan with a note is being updated: it says so, as a ghost does, until it is written.
+    fn mark_updates(&self, before: &Graph) {
+        let mut s = self.shared.lock();
+        let there = |p: &String| before.nodes.contains_key(p) && self.whole.nodes.contains_key(p);
+        let planned: Vec<(String, String)> = s.plan.iter().filter(|(p, n)| !n.note.is_empty() && there(p)).map(|(p, n)| (p.clone(), n.note.clone())).collect();
+        s.marks.retain(|p, m| !m.updating || m.state != MarkState::Working || planned.iter().any(|(q, _)| q == p));
+        for (path, note) in planned {
+            // What the agent marked itself stays as it said.
+            if s.marks.get(&path).is_none_or(|m| m.updating) {
+                s.marks.insert(path, link::Mark { state: MarkState::Working, text: note, since: None, updating: true });
+            }
+        }
+    }
+
+    /// The update arrived: done, and out of the plan, or it would be marked again.
+    fn updated(&self, path: &str) {
+        let mut s = self.shared.lock();
+        if let Some(m) = s.marks.get_mut(path).filter(|m| m.updating && m.state == MarkState::Working) {
+            m.state = MarkState::Done;
+            m.since = None;
+            s.plan.remove(path);
+        }
     }
 
     /// Puts the graph, the plan and the choice of languages on the patch.
@@ -1209,11 +1248,6 @@ impl App {
         if self.holding() {
             frame.back = self.grid_dots(seen, z, p.mute);
         }
-        let borders = self.borders();
-        for (y, x0, x1, _) in &borders {
-            let line = Rect::from_min_max(pos2(*x0, y - 0.5 / z), pos2(*x1, y + 0.5 / z));
-            frame.back.push(Box2::new(line, 1.0, mix(p.rule, p.mute, 0.45)));
-        }
         // A dense patch needs quieter cords to stay readable from afar.
         let dense = (60.0 / self.scene.cords.len().max(1) as f32).clamp(0.3, 1.0).powf((1.6 - z).clamp(0.0, 1.0));
         let mut cords: Vec<(f32, Wire2)> = vec![];
@@ -1306,13 +1340,6 @@ impl App {
         for (path, m) in &self.shared.lock().marks {
             if let Some(i) = self.scene.device_of(path) {
                 marks.entry(i).or_default().push((path.clone(), m.clone()));
-            }
-        }
-        for (path, name) in self.agent_files() {
-            if let Some(i) = self.scene.device_of(&path)
-                && !marks.get(&i).is_some_and(|m| m.iter().any(|m| m.0 == path))
-            {
-                marks.entry(i).or_default().push((path, link::Mark { state: MarkState::Working, text: name, since: None }));
             }
         }
         let pitch = LINE * z;
@@ -1459,15 +1486,6 @@ impl App {
         }
         ui.painter().add(gpu::callback(view, frame, self.cam.center, z, ui.ctx().pixels_per_point(), self.motion.crisp()));
         self.labels(ui, v, p, now, seen, &marks);
-        if 8.0 * z > 5.0 {
-            for (y, x0, _, text) in borders {
-                let ink = Ink::line(ui.painter(), text, 8.0 * z, mono, p.mute);
-                // On the side of the band it names.
-                let up = text.starts_with("uses");
-                let at = v.pos(pos2(x0, y)) + vec2(0.0, if up { -ink.size_now().y - 3.0 * z } else { 3.0 * z });
-                ink.draw(ui.painter(), at, self.motion.crisp());
-            }
-        }
         let size = 6.5 * z;
         if size > 4.0 {
             let paint = ui.painter();
@@ -1549,7 +1567,8 @@ impl App {
                 let size = (8.0 * z).clamp(10.0, 13.0);
                 let line = |(path, m): &(String, link::Mark)| {
                     let of = if n.folder.is_some() { format!("{}  ", file_name(path)) } else { String::new() };
-                    format!("{of}{}  {}", m.state.label(), m.text).trim_end().to_string()
+                    let state = if m.updating && m.state == MarkState::Working { "updating" } else { m.state.label() };
+                    format!("{of}{state}  {}", m.text).trim_end().to_string()
                 };
                 let mut text = m.iter().take(3).map(line).collect::<Vec<_>>().join("\n");
                 if m.len() > 3 {
@@ -1569,97 +1588,6 @@ impl App {
                 Ink::line(paint, t, 10.0, mono, p.bad).draw(paint, pos2(r.left(), r.bottom() + 5.0), crisp);
             }
         }
-    }
-
-    /// The other worktrees of this repository, after its name: the ones that just changed first, with a square.
-    /// A click opens one on the same folder, when it has it. Returns where the strip ends.
-    fn worktree_strip(&mut self, ui: &mut egui::Ui, name: Rect, end: f32, mid: f32, p: &Palette, ctx: &egui::Context) -> Rect {
-        let Some(root) = self.root.clone() else { return name };
-        let mut all = self.worktrees.as_ref().map(|w| w.list.lock().unwrap().clone()).unwrap_or_default();
-        let Some(main) = all.first().map(|w| w.path.clone()) else { return name };
-        if !all.iter().any(|w| w.path == root) {
-            return name;
-        }
-        all.retain(|w| w.path != root);
-        all.sort_by_key(|w| (!w.fresh, std::cmp::Reverse(w.changed)));
-        let paint = ui.painter().clone();
-        let age = |w: &crate::worktree::Worktree| {
-            let s = w.changed.and_then(|c| c.elapsed().ok()).map_or(u64::MAX, |d| d.as_secs());
-            match s {
-                u64::MAX => "no files".to_string(),
-                0..60 => "changed just now".to_string(),
-                60..3600 => format!("changed {} min ago", s / 60),
-                3600..86400 => format!("changed {} h ago", s / 3600),
-                _ => format!("changed {} days ago", s / 86400),
-            }
-        };
-        let tip = |w: &crate::worktree::Worktree| format!("{}\n{}\n{}", w.branch.as_deref().unwrap_or("detached"), age(w), w.path.display());
-        let mut x = name.right() + 16.0;
-        let mut go = None;
-        let mut shown = 0;
-        for (k, w) in all.iter().enumerate() {
-            let text = w.short(&main);
-            let g = paint.layout_no_wrap(text, mono(11.0), Color32::PLACEHOLDER);
-            let mark = if w.fresh { 9.0 } else { 0.0 };
-            // Room for this one, and for the "+n" after it if more follow.
-            let need = mark + g.size().x + if k + 1 < all.len() { 40.0 } else { 0.0 };
-            if x + need > end {
-                break;
-            }
-            let r = Align2::LEFT_CENTER.anchor_size(pos2(x + mark, mid + 1.0), g.size());
-            let res = ui.interact(r.expand2(vec2(5.0 + mark, 8.0)), ui.id().with(("worktree", k)), Sense::click());
-            let label = w.short(&main);
-            res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, &label));
-            let color = if res.hovered() { p.fg } else { p.mute };
-            if w.fresh {
-                paint.rect_filled(Rect::from_center_size(pos2(x + 2.5, r.center().y), Vec2::splat(5.0)), CornerRadius::ZERO, p.fg);
-            }
-            paint.galley_with_override_text_color(r.min, g, color);
-            if res.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip(w)).clicked() {
-                go = Some(w.path.clone());
-            }
-            x = r.right() + 14.0;
-            shown += 1;
-        }
-        if shown < all.len() {
-            let more = format!("+{}", all.len() - shown);
-            let g = paint.layout_no_wrap(more, mono(11.0), Color32::PLACEHOLDER);
-            let r = Align2::LEFT_CENTER.anchor_size(pos2(x, mid + 1.0), g.size());
-            let res = ui.interact(r.expand2(vec2(5.0, 8.0)), ui.id().with("worktrees"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            paint.galley_with_override_text_color(r.min, g, if res.hovered() { p.fg } else { p.mute });
-            egui::Popup::menu(&res).show(|ui| {
-                for w in &all[shown..] {
-                    let label = format!("{}{}", if w.fresh { "■ " } else { "" }, w.short(&main));
-                    if ui.button(label).on_hover_text(tip(w)).clicked() {
-                        go = Some(w.path.clone());
-                    }
-                }
-            });
-            x = r.right();
-        }
-        if let Some(path) = go {
-            // The same folder, if this worktree has it; else its top.
-            let level = if path.join(&self.level).is_dir() { self.level.clone() } else { String::new() };
-            self.pin();
-            self.open_project(path, level, None, ctx);
-        }
-        Rect::from_min_max(name.min, pos2(x.max(name.right()), name.bottom()))
-    }
-
-    /// Lines between the folder and what stands around it from elsewhere: height, from, to, and what is beyond.
-    fn borders(&self) -> Vec<(f32, f32, f32, &'static str)> {
-        let band = |place: Place| self.scene.nodes.iter().filter(|n| n.alive() && n.place == place).map(|n| n.home).reduce(|a, b| a.union(b));
-        let Some(inside) = band(Place::Inside) else { return vec![] };
-        let mut out = vec![];
-        if let Some(a) = band(Place::Above).filter(|a| a.bottom() < inside.top()) {
-            let all = a.union(inside);
-            out.push(((a.bottom() + inside.top()) * 0.5, all.left(), all.right(), "uses, from elsewhere"));
-        }
-        if let Some(b) = band(Place::Below).filter(|b| b.top() > inside.bottom()) {
-            let all = b.union(inside);
-            out.push(((inside.bottom() + b.top()) * 0.5, all.left(), all.right(), "used by, elsewhere"));
-        }
-        out
     }
 
     /// What a device is called on this level.
@@ -1756,6 +1684,7 @@ impl App {
             let g = paint.layout_no_wrap(text.into(), sans(13.0), Color32::PLACEHOLDER);
             let r = align.anchor_size(at, g.size());
             let res = ui.interact(r.expand2(vec2(6.0, 8.0)), ui.id().with(("link", text.split(' ').next(), at.x as i32 / 40)), Sense::click());
+            res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, text));
             let color = if on || res.hovered() { p.fg } else { p.mute };
             paint.galley_with_override_text_color(r.min, g, color);
             if on {
@@ -1771,8 +1700,23 @@ impl App {
         paint.galley(r.min, g, p.fg);
         let menu = ui.interact(r.expand(8.0), ui.id().with("project"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let mut go = None;
+        let mut tree = None;
+        let trees = self.worktree_list();
         egui::Popup::menu(&menu).show(|ui| {
-            for d in &self.projects {
+            // This project's worktrees first: one project in focus, and the places it is worked on.
+            if let Some(main) = trees.first().map(|w| w.path.clone()) {
+                for (k, w) in trees.iter().enumerate() {
+                    let here = self.root.as_ref() == Some(&w.path);
+                    let name = if k == 0 { main.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { format!("  {}", w.short(&main)) };
+                    let label = format!("{name}{}", if w.fresh { "  ■" } else { "" });
+                    let tip = format!("{}\n{}", w.branch.as_deref().unwrap_or("detached"), w.path.display());
+                    if ui.add_enabled(!here, egui::Button::new(label)).on_hover_text(tip).clicked() {
+                        tree = Some(w.path.clone());
+                    }
+                }
+                ui.separator();
+            }
+            for d in self.projects.iter().filter(|d| !trees.iter().any(|w| w.path == **d)) {
                 if ui.button(d.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(d.to_string_lossy()).clicked() {
                     go = Some(d.clone());
                 }
@@ -1785,7 +1729,9 @@ impl App {
         if let Some(d) = go {
             self.link(&d, &ctx);
         }
-        let r = self.worktree_strip(ui, r, (view.left() + view.width() * 0.25 - 40.0).max(r.right() + 140.0), mid, p, &ctx);
+        if let Some(t) = tree {
+            self.open_worktree(t, &ctx);
+        }
 
         // Counts are for the whole project, so a fault three levels down still shows up here.
         let files = self.graph.nodes.len();
@@ -1818,7 +1764,7 @@ impl App {
         }
         let right = view.right() - MARGIN;
         // Beside a terminal there may only be room for what has no key worth remembering.
-        let tidy = if self.arranged() { 48.0 } else { 0.0 };
+        let tidy = if self.arranged() { 112.0 } else { 0.0 };
         let roomy = right - x > 330.0 + tidy;
         // Languages, which can be left out of the patch.
         let languages = self.languages();
@@ -1828,7 +1774,7 @@ impl App {
                 let hidden = self.hidden.contains(label);
                 let g = paint.layout_no_wrap(label.into(), sans(13.0), Color32::PLACEHOLDER);
                 let r = Align2::LEFT_CENTER.anchor_size(pos2(x, mid), g.size());
-                if r.right() + 40.0 > right - if roomy { 322.0 + tidy } else { 150.0 } {
+                if r.right() + 40.0 > right - if roomy { 322.0 + tidy } else { 150.0 + tidy } {
                     break;
                 }
                 let res = ui.interact(r.expand2(vec2(6.0, 8.0)), ui.id().with(("lang", label)), Sense::click());
@@ -1864,8 +1810,17 @@ impl App {
                 self.flip_flow();
             }
         }
-        if roomy && self.arranged() && link(ui, pos2(right - 328.0, mid), Align2::RIGHT_CENTER, "Tidy", false).clicked() {
-            self.tidy(view, now);
+        if self.arranged() && (roomy || right - 270.0 > x) {
+            // Beside a terminal too: a level moved by hand has to have a way back.
+            let res = link(ui, pos2(right - if roomy { 328.0 } else { 172.0 }, mid), Align2::RIGHT_CENTER, "Reset layout", false);
+            let others = self.arranged_levels() - 1;
+            let tip = match others {
+                0 => "This level back to the layout (R). ⌘Z undoes it.".to_string(),
+                n => format!("This level back to the layout (R). Shift-click: also the {n} other level{} moved by hand. ⌘Z undoes it.", if n == 1 { "" } else { "s" }),
+            };
+            if res.on_hover_text(tip).clicked() {
+                if ui.input(|i| i.modifiers.shift) { self.tidy_all(view, now) } else { self.tidy(view, now) }
+            }
         }
         if link(ui, pos2(right - if roomy { 254.0 } else { 90.0 }, mid), Align2::RIGHT_CENTER, "Terminal", self.side.on).clicked() {
             self.toggle_side();
@@ -1923,7 +1878,7 @@ impl App {
         let here = self.scene.nodes.iter().filter(|n| n.alive()).count();
         let live = if self.server.is_some() { "live" } else { "live, no agent link" };
         // Whose work this is.
-        let agent = self.side.agent.as_ref().and_then(|a| Some(format!("{} {}   ", a.name.as_ref()?, a.status))).unwrap_or_default();
+        let agent = self.side.agent.as_ref().and_then(|a| Some(format!("{}   ", a.name.as_ref()?))).unwrap_or_default();
         if self.root.is_some() && self.baking.is_none() {
             paint.text(pos2(right, y), Align2::RIGHT_CENTER, format!("{agent}{here} on this level   {files} files   {live}"), mono(11.0), p.mute);
         }
@@ -2114,7 +2069,6 @@ impl eframe::App for App {
         let all = ctx.content_rect();
         let (now, dt) = ctx.input(|i| (i.time, i.stable_dt.min(0.05)));
         let view = self.side_input(ui, all);
-        self.keep_to_agent(view, now, &ctx);
         self.step_parked();
         self.take_updates(now, view);
         if let Some(level) = self.going.take() {
@@ -2293,6 +2247,19 @@ mod tests {
         write("src/ui/chart.js", "import { list } from './list.js';\nimport { bus } from '../bus.js';\n\nexport function chart(ctx) {\n  bus.on('loaded', () => {\n    list.forEach((v, i) => ctx.fillRect(i * 8, 0, 6, v));\n  });\n}\n");
         until(&mut h, "solid", |a| a.scene.get("src/ui/chart.js").is_some_and(|n| n.ghost.is_none()));
         assert_eq!(h.state().scene.cords.values().filter(|c| c.planned && c.dying.is_none()).count(), 0, "the plan is fulfilled");
+        h.run_steps(60);
+
+        // A file that exists, planned with a note, says it is being updated until it is written.
+        s.apply(&json!({ "do": "plan", "nodes": [{ "path": "src/ui/list.js", "note": "Sorts the items first" }] }));
+        let updating = |a: &App| a.shared.lock().marks.get("src/ui/list.js").map(|m| (m.updating, m.state, m.text.clone()));
+        until(&mut h, "updating", |a| updating(a).is_some_and(|m| m.0 && m.1 == MarkState::Working && m.2.contains("Sorts")));
+        assert!(h.state().scene.get("src/ui/list.js").is_some_and(|n| n.ghost.is_none()), "itself, not a ghost");
+        h.run_steps(60);
+        shot(&mut h, "small-updating");
+        let had = std::fs::read_to_string(dir.join("src/ui/list.js")).unwrap();
+        write("src/ui/list.js", &format!("{had}// sorted\n"));
+        until(&mut h, "updated", |a| updating(a).is_some_and(|m| m.1 == MarkState::Done));
+        assert!(!h.state().shared.lock().plan.contains_key("src/ui/list.js"), "out of the plan, so it isn't marked again");
         h.run_steps(60);
 
         // An unplanned file scales in, caught halfway.
@@ -2788,63 +2755,8 @@ exec cat"#;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Going from agent to agent in herdr takes the patch along.
-    #[cfg(unix)]
-    #[test]
-    fn keeps_to_the_agent() {
-        use std::sync::Mutex;
-        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-herdr-{}", std::process::id()));
-        for p in ["one", "two"] {
-            for d in ["src", "lib"] {
-                std::fs::create_dir_all(dir.join(p).join(d)).unwrap();
-                std::fs::write(dir.join(p).join(d).join("a.js"), "export const a = 1;").unwrap();
-                std::fs::write(dir.join(p).join(d).join("b.js"), "import { a } from './a.js';").unwrap();
-            }
-            std::fs::write(dir.join(p).join("package.json"), "{}").unwrap();
-        }
-        let pane = |id: &str, agent: &str, cwd: &str| json!({ "pane_id": id, "agent": agent, "agent_status": "working", "cwd": dir.join(cwd) });
-        let now = Arc::new(Mutex::new(pane("w1:p1", "codex", "one/src")));
-        let socket = dir.join("h.sock");
-        crate::herdr::tests::stand_in(&socket, now.clone());
-        let mut h = window(&dir.join("one"));
-        until(&mut h, "bake", |a| !a.scene.nodes.is_empty());
-        let here = |a: &App| (a.root.as_ref().map(|r| r.file_name().unwrap().to_string_lossy().into_owned()).unwrap_or_default(), a.level.clone());
-        let at = |p: &str, l: &str| (p.to_string(), l.to_string());
-        assert_eq!(here(h.state()), at("one", ""));
-        let ctx = h.ctx.clone();
-        h.state_mut().follow_agents(socket, &ctx);
-        until(&mut h, "where the first one is", |a| here(a) == at("one", "src"));
-        *now.lock().unwrap() = pane("w1:p2", "claude", "two");
-        until(&mut h, "the other's project", |a| here(a) == at("two", "") && a.baking.is_none());
-        h.state_mut().goto("lib", Rect::from_min_size(Pos2::ZERO, SIZE), 1.0);
-        // The first project goes on being read while it's away.
-        std::fs::write(dir.join("one/src/c.js"), "import { a } from './a.js';").unwrap();
-        until(&mut h, "news from out of sight", |a| a.parked.iter().any(|d| d.fresh.as_ref().is_some_and(|g| g.nodes.len() == 5)));
-        *now.lock().unwrap() = pane("w1:p1", "codex", "one/src");
-        until(&mut h, "back, with the new file", |a| here(a) == at("one", "src") && a.scene.index.contains_key("src/c.js"));
-        *now.lock().unwrap() = pane("w1:p2", "claude", "two");
-        until(&mut h, "where they were looking before", |a| here(a) == at("two", "lib"));
-        // Someone who picks a project keeps it, until they go to another agent.
-        h.state_mut().link(&dir.join("one"), &ctx);
-        *now.lock().unwrap() = pane("w1:p2", "claude", "two/src");
-        std::thread::sleep(Duration::from_millis(1500));
-        h.run_steps(5);
-        assert_eq!(here(h.state()).0, "one");
-        // An agent without code, and a shell, which changes nothing.
-        *now.lock().unwrap() = pane("w1:p3", "claude", "");
-        until(&mut h, "nothing to show", |a| a.root.is_none());
-        h.run_steps(5);
-        shot(&mut h, "agent-without-project");
-        *now.lock().unwrap() = pane("w1:p1", "codex", "one/lib");
-        until(&mut h, "and back again", |a| here(a).0 == "one");
-        *now.lock().unwrap() = json!({ "pane_id": "w1:p9", "agent_status": "unknown", "cwd": dir });
-        until(&mut h, "the shell", |a| a.side.agent.as_ref().is_some_and(|a| a.name.is_none()));
-        assert_eq!(here(h.state()).0, "one");
-        drop(h);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// A sibling worktree that just changed shows after the name, marked; a click opens it on the same folder.
+    /// The terminal lists the project and its worktrees; a click opens one on the same folder, with a terminal of its own,
+    /// and the one before goes on running.
     #[test]
     fn worktrees() {
         let base = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat-worktrees-{}", std::process::id()));
@@ -2866,6 +2778,8 @@ exec cat"#;
         let mut h = window(&main.join("lib"));
         until(&mut h, "bake", |a| !a.scene.nodes.is_empty());
         until(&mut h, "the list", |a| a.worktrees.as_ref().is_some_and(|w| w.list.lock().unwrap().len() == 2));
+        h.state_mut().toggle_side();
+        until(&mut h, "a terminal", |a| a.side.term.is_some());
         h.run_steps(5);
         h.get_by_label("side").click();
         until(&mut h, "the other worktree", |a| a.root.as_deref() == Some(side.as_path()) && a.baking.is_none() && !a.scene.nodes.is_empty());
@@ -2873,9 +2787,14 @@ exec cat"#;
         assert!(h.state().graph.nodes.contains_key("b.js") && !h.state().graph.nodes.contains_key("lib/b.js"), "the moved file is where it went");
         h.run_steps(5);
         shot(&mut h, "worktrees");
-        // And back: the first one is in the strip now.
+        until(&mut h, "its own terminal", |a| a.side.term.is_some());
+        // And back, to the terminal that was there.
         h.get_by_label("proj").click();
         until(&mut h, "back", |a| a.root.as_deref() == Some(main.as_path()));
+        h.run_steps(5);
+        assert!(h.state().side.term.is_some(), "the first terminal again");
+        assert_eq!(h.state().projects.iter().filter(|p| p.starts_with(&base)).count(), 1, "a worktree is no project of its own");
+        h.state_mut().toggle_side();
         drop(h);
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -3024,6 +2943,28 @@ exec cat"#;
         h.key_press_modifiers(M::COMMAND, Key::Z);
         h.run_steps(90);
         assert!(h.state().arranged() && many.iter().all(|(k, r)| homes(&h)[k].min == r.min));
+
+        // The button does what R does, beside the terminal too.
+        h.state_mut().toggle_side();
+        h.run_steps(30);
+        h.get_by_label("Reset layout").click();
+        h.run_steps(90);
+        assert!(!h.state().arranged());
+        h.key_press_modifiers(M::COMMAND, Key::Z);
+        h.run_steps(90);
+        assert!(h.state().arranged());
+        h.state_mut().toggle_side();
+        h.run_steps(30);
+        // With shift, every level, and back in one step.
+        let spots = h.state().hand.levels[""].clone();
+        h.state_mut().hand.levels.insert("elsewhere".into(), spots);
+        h.get_by_label("Reset layout").click_modifiers(M::SHIFT);
+        h.run_steps(90);
+        assert!(h.state().hand.levels.is_empty() && !h.state().arranged());
+        h.key_press_modifiers(M::COMMAND, Key::Z);
+        h.run_steps(90);
+        assert_eq!(h.state().hand.levels.keys().collect::<Vec<_>>(), ["", "elsewhere"]);
+        assert!(many.iter().all(|(k, r)| homes(&h)[k].min == r.min));
         drop(h);
         std::fs::remove_dir_all(dir).unwrap();
     }

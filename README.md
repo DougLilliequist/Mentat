@@ -48,11 +48,13 @@ by folder beyond that. A folder that does both stands there once, on the side wi
 - **Ringed light**: the file emits. **Light red**: the file is broken (syntax error, an import that isn't there, a name that
   isn't exported). A red pin on top is an import that leads nowhere.
 - **Dashed ghost**: the agent plans to write this file, and dashed cords are the ones it plans. It turns solid when the file exists.
+- **Updating**: a file that exists, in the agent's plan with a note (or a component placed on it), gets a dashed outline and
+  "updating" with that note, until the file is written. Then it says done, and fades.
 - **Cords** are 2 points wide at every zoom.
 - **Worktrees** of the project follow its name in the header, the ones changed in the last 10 minutes first, with a square.
   An agent often works in a worktree of its own; a click opens it on the same folder.
 - **Hollow devices** above and below a folder's own are files from elsewhere: above what it uses, below what uses it. They show
-  their folder under the name, and a line with a label keeps them apart from the folder's own files.
+  their folder under the name.
 - **A quiet cord back up**: two folders that use each other. The cord against the flow is dimmer until you point at it, and is
   named with the file it is for (`main.js`, or `main.js +2`). Inside the folder, that file is a device of its own, and the loop is gone.
 
@@ -61,7 +63,7 @@ by folder beyond that. A folder that does both stands there once, on the side wi
 | scroll, pinch | zoom; over readable code, scroll reads the code |
 | drag | pan; on a device (on its title when the code is readable), move it |
 | ctrl-drag, shift-click | pick several devices; a drag moves them all |
-| ⌘Z, R or Tidy | undo a move, or lay the level out again |
+| ⌘Z, R or Reset layout | undo a move, or lay the level out again; shift-click Reset layout for every level |
 | right-click | ask for a component there (or for the device under the pointer, or the picked ones) |
 | click | select: neighbours stay lit, the panel opens |
 | double-click, Enter | open a file's code, or go into a folder |
@@ -74,7 +76,7 @@ by folder beyond that. A folder that does both stands there once, on the side wi
 
 Devices stand on a grid of 20 units and move from step to step. Once one is moved, the whole level keeps its places, so a new file
 doesn't shuffle the rest: it goes next to what it uses or is used by. Cords find their way around devices wherever they stand.
-Places are kept per project in `~/.mentat/arranged-<id>.json`. Tidy (top right) or R gives the level back to the layout, and ⌘Z undoes.
+Places are kept per project in `~/.mentat/arranged-<id>.json`. Reset layout (top right) or R gives the level back to the layout; shift-click gives every level back. ⌘Z undoes.
 
 ## Components
 
@@ -91,13 +93,18 @@ Right-click on the patch, write what you want there, and press Enter. Shift+Ente
 
 Mentat is a viewer first: the terminal is closed until you ask for it, and until then Mentat neither runs nor reads anything of an agent's.
 
-Terminal (top right), ⌘J or ⌥F12 opens it next to the patch. It runs [herdr](https://herdr.dev), or your shell where herdr isn't installed.
-`mentat --terminal` starts with it open, and `mentat --terminal='<command>'` runs something else in it.
+Terminal (top right), ⌘J or ⌥F12 opens it next to the patch: your shell, in the project. `mentat --terminal` starts with it open, and
+`mentat --terminal='<command>'` runs something else in it. Start your agent in it (`claude`, `codex`, ...).
 
-- **The patch follows the agent you are with in herdr.** Go to another agent and the patch goes to the project it works in. The last five
-  projects stay baked, each at the level you left it. Choose a project yourself and it stays until you go to another agent.
-- **Where an agent works** is the folder herdr reports. For Claude Code it is also the files of its latest edits, read from its transcript
-  in `~/.claude/projects` on this computer. Files it edits in this turn are marked as working.
+- **One project in focus, one terminal per worktree.** When the project has git worktrees, a list left of the terminal shows the project
+  and each of them: the agent running there, or else its branch. A click opens that worktree in the patch, on the same folder, and its own
+  terminal. The others go on running behind it (a hollow square); one that changed in the last 10 minutes has a filled square.
+  The project name (top left) lists the same worktrees, and other projects below them.
+- **Closing the panel** hides the terminals; they go on running. Quitting Mentat ends them.
+- **The agent** is the program in front in the terminal, by its name (`claude`, `codex`, `gemini`, `aider`, `opencode`, ...). Components
+  go only to one of those, never to a shell or an editor.
+- **Images**: ⌘V of a copied image sends Ctrl+V, so the agent takes it from the clipboard. A copied or dropped file is written as a
+  terminal writes a dropped one, escaped, so the agent sees an image to attach.
 - **Put a file in the prompt** with ⌘click on its device, ⌘Enter for the selected one, or "Add to claude" in the panel. It is typed, not
   sent. With a line open it names the line.
 - ⌘ shortcuts stay with the patch while the terminal has the keyboard.

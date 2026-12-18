@@ -123,8 +123,8 @@ Keep it short:
 
 - Double-click or zoom into a folder to enter it; Esc to leave. Hover a file to see which way its cords go.
 - Right-click on the patch to write a component: a short wish that goes to the agent in Mentat's terminal.
-- The Terminal link (or ⌘J) opens a terminal next to the patch. With [herdr](https://herdr.dev) installed, the patch follows the
-  agent you select. herdr is optional.
+- The Terminal link (or ⌘J) opens a terminal next to the patch, in the project. Start the agent there (`claude`, `codex`). A project
+  with git worktrees gets a list of them next to the terminal, each with its own terminal; a click opens one in the patch too.
 - The agent can now use the `mentat` tools: `overview` to start, `impact` before a change, `plan` to show new files before they exist.
 - On Windows the window and the agent cannot talk yet: `look`, `focus`, `mark`, `plan` and `component` have no effect there. The
   analysis tools (`overview`, `inspect`, `impact`, `trace`) work.

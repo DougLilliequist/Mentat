@@ -1,33 +1,57 @@
-//! The optional terminal beside the patch, and the patch keeping to whatever the agent selected in it
-//! is working on. Closed, none of this runs: Mentat is a viewer first.
+//! The optional terminal beside the patch: one for the project and one for each of its git worktrees, in a list. The patch shows the worktree whose terminal is in front. Closed, none of this runs: Mentat is a viewer first.
 
 use super::*;
-use crate::herdr::{self, Agent};
-use crate::term::{Look, Term};
+use crate::term::{AGENTS, Look, Term};
+use crate::worktree::Worktree;
 use eframe::egui::{Event, EventFilter, Modifiers};
 
 /// The patch keeps at least this much.
 const ROOM: f32 = 480.0;
-/// Projects that stay linked out of sight, so going back to an agent is instant.
+/// Projects that stay linked out of sight, so going back to a worktree is instant.
 const KEPT: usize = 5;
+/// The list of worktrees, left of the terminal.
+const LIST: f32 = 150.0;
+const ROW: f32 = 34.0;
+
+/// What runs in front in a terminal, if it is an agent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Agent {
+    /// The folder its terminal started in, which is also how its prompt is told apart from another's.
+    pub pane: String,
+    /// "claude", "codex". A shell, an editor or anything else is none.
+    pub name: Option<String>,
+    pub dir: Option<PathBuf>,
+}
+
+/// A terminal that started, or the reason it didn't.
+#[derive(Default)]
+struct Pane {
+    term: Option<Term>,
+    failed: Option<String>,
+}
 
 #[derive(Default)]
 pub struct Side {
     pub on: bool,
     pub focused: bool,
     width: f32,
-    /// What to run instead of herdr or a shell.
+    /// What to run instead of a shell.
     command: Option<String>,
+    /// The terminal in front, and the folder it belongs to.
     pub term: Option<Term>,
     failed: Option<String>,
-    agents: Option<Receiver<Agent>>,
+    of: Option<PathBuf>,
+    /// The others, still running.
+    kept: HashMap<PathBuf, Pane>,
     pub agent: Option<Agent>,
-    /// Where the person was looking, per pane.
-    spots: HashMap<String, (PathBuf, String)>,
-    /// They chose a project themselves, so leave it until they go to another agent.
-    pinned: bool,
+    /// When the program in front was last asked for; what runs in the kept ones, by folder.
+    looked: Option<std::time::Instant>,
+    names: HashMap<PathBuf, String>,
     was_focused: bool,
     resizing: bool,
+    /// Tests have no agent to start: the program in front is called this.
+    #[cfg(test)]
+    pub pretend: Option<String>,
 }
 
 impl Side {
@@ -46,14 +70,44 @@ impl Side {
         self.term.as_ref().is_some_and(|t| t.over)
     }
 
-    /// The program to run, and whether it's herdr.
-    fn program(&self) -> ((String, Vec<String>), bool) {
-        let shell = std::env::var("SHELL").unwrap_or("/bin/sh".into());
-        match (&self.command, herdr::program()) {
-            (Some(c), _) => ((shell, vec!["-c".into(), c.clone()]), false),
-            (None, Some(p)) => ((p.to_string_lossy().into_owned(), vec![]), true),
-            (None, None) => ((shell, vec!["-l".into()]), false),
+    /// The program to run.
+    fn program(&self) -> (String, Vec<String>) {
+        let shell = std::env::var("SHELL").unwrap_or(if cfg!(windows) { "powershell.exe".into() } else { "/bin/sh".into() });
+        match &self.command {
+            Some(c) if cfg!(windows) => (shell, vec!["-Command".into(), c.clone()]),
+            Some(c) => (shell, vec!["-c".into(), c.clone()]),
+            None if cfg!(windows) => (shell, vec![]),
+            None => (shell, vec!["-l".into()]),
         }
+    }
+
+    /// Puts the terminal of `dir` in front; the one that was there goes on running behind it.
+    fn bring(&mut self, dir: Option<&PathBuf>) {
+        if self.of.as_ref() == dir {
+            return;
+        }
+        if let Some(of) = self.of.take() {
+            self.term.iter().for_each(|t| t.hide(true));
+            self.kept.insert(of, Pane { term: self.term.take(), failed: self.failed.take() });
+        }
+        let pane = dir.and_then(|d| self.kept.remove(d)).unwrap_or_default();
+        pane.term.iter().for_each(|t| t.hide(false));
+        (self.term, self.failed, self.of) = (pane.term, pane.failed, dir.cloned());
+        (self.agent, self.looked) = (None, None);
+    }
+
+    /// Who is in front, asked at most twice a second, and only while frames are drawn anyway.
+    fn look(&mut self) {
+        if self.looked.is_some_and(|t| t.elapsed().as_secs_f32() < 0.5) {
+            return;
+        }
+        self.looked = Some(std::time::Instant::now());
+        let agent = |t: &Term| t.foreground().filter(|n| AGENTS.contains(&n.as_str()));
+        let name = self.term.as_ref().filter(|t| !t.over).and_then(agent);
+        #[cfg(test)]
+        let name = name.or(self.pretend.clone());
+        self.agent = self.of.as_ref().map(|d| Agent { pane: d.to_string_lossy().into_owned(), name, dir: Some(d.clone()) });
+        self.names = self.kept.iter().filter_map(|(d, p)| Some((d.clone(), p.term.as_ref().filter(|t| !t.over).and_then(agent)?))).collect();
     }
 }
 
@@ -149,11 +203,11 @@ impl App {
     }
 
     pub(super) fn toggle_side(&mut self) {
+        // Closed, the terminals go on running: an agent may be at work in one.
         self.side.on = !self.side.on;
         self.side.focused = self.side.on;
-        if !self.side.on {
-            // The agents themselves live on in herdr.
-            (self.side.term, self.side.agents, self.side.agent, self.side.failed) = (None, None, None, None);
+        if let Some(t) = &self.side.term {
+            t.hide(!self.side.on);
         }
         save_setting(|s| s["terminal"] = json!(self.side.on));
     }
@@ -187,6 +241,16 @@ impl App {
         if let Some(p) = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten()) {
             self.side.focused = rect.contains(p) && !self.side.resizing;
         }
+        // Files dropped on the terminal are written into it, as any terminal does; elsewhere a folder opens as a project.
+        let over = ctx.input(|i| i.pointer.hover_pos()).map_or(self.side.focused, |p| rect.contains(p));
+        if over && let Some(t) = self.side.term.as_ref().filter(|t| !t.over) {
+            let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+            let paths: Vec<String> = dropped.iter().map(|f| crate::term::escaped(&f.path().to_string_lossy())).collect();
+            if !paths.is_empty() {
+                t.insert(&(paths.join(" ") + " "));
+                self.side.focused = true;
+            }
+        }
         if self.search.list.is_some() || self.search.bar.as_ref().is_some_and(|b| b.typing) {
             self.side.focused = false;
         }
@@ -201,7 +265,7 @@ impl App {
             ctx.input_mut(|i| {
                 i.events.retain(|e| {
                     let ours = match e {
-                        Event::Key { key, modifiers: m, .. } => !m.command || m.ctrl || (!m.alt && matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::Backspace)),
+                        Event::Key { key, modifiers: m, .. } => !m.command || m.ctrl || (!m.alt && matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::Backspace | Key::V)),
                         Event::Text(_) => !i.modifiers.command,
                         Event::Paste(_) | Event::Copy | Event::Cut | Event::Ime(_) => true,
                         _ => false,
@@ -231,29 +295,32 @@ impl App {
         let ctx = ui.ctx().clone();
         let rect = Rect::from_min_max(all.min, pos2(view.left(), all.bottom()));
         let look = Look { bg: p.bg, fg: p.fg, mute: p.mute, dark: self.shade };
+        let root = self.root.clone();
+        self.side.bring(root.as_ref());
         if self.side.term.is_none() && self.side.failed.is_none() {
-            let (command, herdr) = self.side.program();
-            match Term::start(command, self.root.clone(), &ctx) {
+            match Term::start(self.side.program(), root.clone(), &ctx) {
                 Ok(t) => self.side.term = Some(t),
                 Err(e) => self.side.failed = Some(e.to_string()),
             }
-            if herdr && self.side.agents.is_none() {
-                self.follow_agents(herdr::socket(), &ctx);
-            }
         }
+        self.side.look();
+        let trees = self.worktree_list();
+        let listed = trees.len() > 1 && rect.width() >= LIST + 260.0;
+        let at = if listed { Rect::from_min_max(pos2(rect.left() + LIST, rect.top()), rect.max) } else { rect };
+
         // Holds the keyboard focus.
-        ui.interact(rect, ui.id().with("terminal"), Sense::click());
-        let hovered = ui.rect_contains_pointer(rect) && !self.side.resizing;
+        ui.interact(at, ui.id().with("terminal"), Sense::click());
+        let hovered = ui.rect_contains_pointer(at) && !self.side.resizing;
         let paint = ui.painter().with_clip_rect(rect);
         paint.rect_filled(rect, CornerRadius::ZERO, p.bg);
         if let Some(t) = &mut self.side.term {
             t.step(&ctx, &look);
-            t.mouse(ui, rect, hovered);
+            t.mouse(ui, at, hovered);
             if self.side.focused != self.side.was_focused {
                 t.focus(self.side.focused);
                 self.side.was_focused = self.side.focused;
             }
-            t.draw(ui, rect, &mono(13.0), &look, self.side.focused && !t.over);
+            t.draw(ui, at, &mono(13.0), &look, self.side.focused && !t.over);
         }
         let note = match (&self.side.failed, &self.side.term) {
             (Some(e), _) => Some(format!("It didn't start: {e}. Enter tries again.")),
@@ -261,57 +328,72 @@ impl App {
             _ => None,
         };
         if let Some(n) = note {
-            let r = Rect::from_min_max(pos2(rect.left(), rect.bottom() - FOOTER), rect.max);
+            let r = Rect::from_min_max(pos2(at.left(), at.bottom() - FOOTER), at.max);
             paint.rect_filled(r, CornerRadius::ZERO, p.bg);
             paint.text(pos2(r.left() + crate::term::PAD, r.center().y), Align2::LEFT_CENTER, n, mono(11.0), p.mute);
+        }
+        if listed {
+            self.worktree_rows(ui, Rect::from_min_max(rect.min, pos2(rect.left() + LIST, rect.bottom())), &trees, p);
         }
         ui.painter().vline(rect.right(), rect.y_range(), Stroke::new(1.0, if self.side.resizing || self.side.focused { mix(p.rule, p.fg, 0.35) } else { p.rule }));
     }
 
-    pub(super) fn follow_agents(&mut self, socket: PathBuf, ctx: &egui::Context) {
-        let wake = ctx.clone();
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        self.side.agents = Some(herdr::follow(socket, home, move || wake.request_repaint()));
+    /// The project and its worktrees, one row each: name, then the agent at work there, or else the branch.
+    fn worktree_rows(&mut self, ui: &mut egui::Ui, rect: Rect, trees: &[Worktree], p: &Palette) {
+        let paint = ui.painter().with_clip_rect(rect);
+        paint.vline(rect.right(), rect.y_range(), Stroke::new(1.0, p.rule));
+        let main = trees[0].path.clone();
+        let mut go = None;
+        for (k, w) in trees.iter().enumerate() {
+            let r = Rect::from_min_size(rect.min + vec2(0.0, 10.0 + k as f32 * ROW), vec2(rect.width(), ROW));
+            if r.top() > rect.bottom() {
+                break;
+            }
+            let here = self.root.as_ref() == Some(&w.path);
+            let res = ui.interact(r, ui.id().with(("tree", k)), Sense::click());
+            let name = if k == 0 { main.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { w.short(&main) };
+            res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, &name));
+            let (ink, faint) = if here { (p.bg, mix(p.bg, p.fg, 0.45)) } else if res.hovered() { (p.fg, p.mute) } else { (mix(p.mute, p.fg, 0.5), p.mute) };
+            if here {
+                paint.rect_filled(r, CornerRadius::ZERO, p.fg);
+            }
+            let agent = if here { self.side.agent.as_ref().and_then(|a| a.name.clone()) } else { self.side.names.get(&w.path).cloned() };
+            let running = here || self.side.kept.get(&w.path).is_some_and(|p| p.term.as_ref().is_some_and(|t| !t.over));
+            let below = match (&agent, &w.branch) {
+                (Some(a), _) => a.clone(),
+                (None, Some(b)) => b.clone(),
+                (None, None) => "detached".into(),
+            };
+            let x = r.left() + 14.0;
+            paint.text(pos2(x, r.top() + 10.0), Align2::LEFT_CENTER, name, medium(12.0), ink);
+            paint.text(pos2(x, r.top() + 24.0), Align2::LEFT_CENTER, below, mono(10.0), if agent.is_some() { ink } else { faint });
+            // A square for one that just changed; a hollow one for a terminal that runs out of sight.
+            let mark = Rect::from_center_size(pos2(r.left() + 6.0, r.top() + 10.0), Vec2::splat(4.0));
+            if w.fresh {
+                paint.rect_filled(mark, CornerRadius::ZERO, ink);
+            } else if running && !here {
+                paint.rect_stroke(mark, CornerRadius::ZERO, Stroke::new(1.0, faint), egui::StrokeKind::Inside);
+            }
+            let tip = format!("{}\n{}", w.branch.as_deref().unwrap_or("detached"), w.path.display());
+            if res.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() && !here {
+                go = Some(w.path.clone());
+            }
+        }
+        if let Some(path) = go {
+            self.open_worktree(path, ui.ctx());
+        }
     }
 
-    /// The person chose this project, whatever the agent is doing.
-    pub(super) fn pin(&mut self) {
-        self.side.pinned = self.side.agents.is_some();
+    /// The worktrees of the project on screen, the main one first; none when it has only itself.
+    pub(super) fn worktree_list(&self) -> Vec<Worktree> {
+        let all = self.worktrees.as_ref().map(|w| w.list.lock().unwrap().clone()).unwrap_or_default();
+        if self.root.as_ref().is_some_and(|r| all.iter().any(|w| w.path == *r)) { all } else { vec![] }
     }
 
-    /// Keeps the patch on what the selected agent is working on.
-    pub(super) fn keep_to_agent(&mut self, view: Rect, now: f64, ctx: &egui::Context) {
-        let Some(a) = self.side.agents.as_ref().and_then(|r| r.try_iter().last()) else { return };
-        if a.pane.is_empty() || self.side.agent.as_ref() == Some(&a) {
-            return;
-        }
-        let before = self.side.agent.replace(a.clone());
-        let other = before.as_ref().is_none_or(|b| b.pane != a.pane);
-        if other {
-            if let (Some(b), Some(root)) = (before, &self.root) {
-                self.side.spots.insert(b.pane, (root.clone(), self.level.clone()));
-            }
-            self.side.pinned = false;
-        }
-        if self.side.pinned {
-            return;
-        }
-        let Some(root) = a.work.project.clone() else {
-            // An agent that hasn't touched any code has none to show. A shell says nothing either way.
-            if other && a.name.is_some() {
-                self.show_project(None);
-            }
-            return;
-        };
-        if !other && self.root.as_ref() == Some(&root) {
-            return;
-        }
-        let spot = self.side.spots.get(&a.pane).filter(|s| s.0 == root).map(|s| s.1.clone());
-        let level = spot.unwrap_or_else(|| {
-            let at = a.work.at.as_deref().and_then(|p| p.strip_prefix(&root).ok()).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-            if a.work.files.is_empty() && !Path::new(&at).extension().is_some_and(|_| Lang::of(Path::new(&at)).is_some()) { at } else { parent(&at).to_string() }
-        });
-        self.open_project(root, level, Some((view, now)), ctx);
+    /// Opens a worktree of this project on the same folder, if it has it.
+    pub(super) fn open_worktree(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let level = if path.join(&self.level).is_dir() { self.level.clone() } else { String::new() };
+        self.open_project(path, level, None, ctx);
     }
 
     /// Who hears about a device when it's put in context, if the terminal is there to take it.
@@ -351,12 +433,5 @@ impl App {
     pub(super) fn at(&self, i: usize) -> Pos2 {
         let v = View { screen: Rect::from_min_size(pos2(1480.0 - self.size.x, 0.0), self.size), cam: self.cam };
         v.pos(self.scene.nodes[i].rect.center())
-    }
-
-    /// Files the selected agent is editing in this project, as the patch names them.
-    pub(super) fn agent_files(&self) -> Vec<(String, String)> {
-        let Some(a) = self.side.agent.as_ref().filter(|a| a.status == "working") else { return vec![] };
-        let (Some(name), Some(root)) = (&a.name, &self.root) else { return vec![] };
-        a.work.files.iter().filter_map(|f| f.strip_prefix(root).ok()).map(|f| (f.to_string_lossy().replace('\\', "/"), name.clone())).collect()
     }
 }

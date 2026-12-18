@@ -22,6 +22,8 @@ struct Ear {
     ctx: egui::Context,
     tx: Sender<TermEvent>,
     pty: Arc<OnceLock<EventLoopSender>>,
+    /// Out of sight: what it prints waits for the next frame there is anyway.
+    hidden: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl EventListener for Ear {
@@ -36,6 +38,9 @@ impl EventListener for Ear {
             }
             TermEvent::Wakeup => {}
             e => _ = self.tx.send(e),
+        }
+        if self.hidden.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
         }
         // The program printed something.
         // ast-grep-ignore: no-repaint
@@ -82,6 +87,12 @@ pub struct Term {
     held: Option<u8>,
     at: (usize, usize),
     preedit: String,
+    /// The terminal's side of the pty, to ask what runs in front.
+    #[cfg(unix)]
+    tty: Option<std::fs::File>,
+    hidden: Arc<std::sync::atomic::AtomicBool>,
+    /// When the last paste brought text: a ⌘V without any is an image, for the program to read itself.
+    pasted: Option<std::time::Instant>,
     pub over: bool,
 }
 
@@ -89,7 +100,7 @@ impl Term {
     /// Runs `command` (program, arguments) in `dir`.
     pub fn start(command: (String, Vec<String>), dir: Option<PathBuf>, ctx: &egui::Context) -> std::io::Result<Self> {
         let (tx, events) = channel();
-        let ear = Ear { ctx: ctx.clone(), tx, pty: Arc::default() };
+        let ear = Ear { ctx: ctx.clone(), tx, pty: Arc::default(), hidden: Arc::default() };
         let size = Size { cols: 80, rows: 24 };
         let emu = Arc::new(FairMutex::new(Emulator::new(Config { scrolling_history: 5000, ..Default::default() }, &size, ear.clone())));
         let env = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "mentat")];
@@ -102,11 +113,43 @@ impl Term {
             escape_args: true,
         };
         let pty = tty::new(&options, window(size, vec2(8.0, 16.0)), 0)?;
+        #[cfg(unix)]
+        let tty = pty.file().try_clone().ok();
+        let hidden = ear.hidden.clone();
         let run = EventLoop::new(emu.clone(), ear.clone(), pty, true, false)?;
         let pty = run.channel();
         let _ = ear.pty.set(pty.clone());
         run.spawn();
-        Ok(Term { emu, pty, events, size, cell: vec2(8.0, 16.0), wheel: 0.0, held: None, at: (0, 0), preedit: String::new(), over: false })
+        Ok(Term { emu, pty, events, size, cell: vec2(8.0, 16.0), wheel: 0.0, held: None, at: (0, 0), preedit: String::new(),
+            #[cfg(unix)]
+            tty,
+            hidden,
+            pasted: None,
+            over: false,
+        })
+    }
+
+    /// Out of sight it doesn't wake the window; it goes on running.
+    pub fn hide(&self, hidden: bool) {
+        self.hidden.store(hidden, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The name of the program in front: the shell itself, or what it runs (`claude`, `vim`).
+    #[cfg(unix)]
+    pub fn foreground(&self) -> Option<String> {
+        use std::os::fd::AsRawFd;
+        let fd = self.tty.as_ref()?.as_raw_fd();
+        // SAFETY: a plain query on a descriptor we own.
+        let group = unsafe { libc::tcgetpgrp(fd) };
+        if group <= 0 {
+            return None;
+        }
+        name_of(group)
+    }
+
+    #[cfg(not(unix))]
+    pub fn foreground(&self) -> Option<String> {
+        None
     }
 
     fn send(&self, bytes: impl Into<Vec<u8>>) {
@@ -146,7 +189,16 @@ impl Term {
         for e in events {
             match e {
                 Event::Text(t) => out.extend(t.as_bytes()),
-                Event::Paste(t) => out.extend(paste(&t, mode)),
+                Event::Paste(t) => {
+                    self.pasted = Some(std::time::Instant::now());
+                    out.extend(paste(&files(&t).unwrap_or(t), mode));
+                }
+                // egui sends nothing for a ⌘V of an image. Ctrl+V is how agents (Claude Code, Codex) take one from the clipboard.
+                Event::Key { key: Key::V, pressed: false, modifiers, .. } if modifiers.command && !modifiers.ctrl => {
+                    if self.pasted.take().is_none_or(|t| t.elapsed().as_secs_f32() > 1.0) {
+                        out.push(0x16);
+                    }
+                }
                 Event::Key { key, pressed: true, modifiers, .. } => out.extend(encode(key, modifiers, mode).unwrap_or_default()),
                 Event::Copy => {
                     let picked = self.emu.lock().selection_to_string().filter(|s| !s.is_empty());
@@ -394,13 +446,77 @@ impl Term {
 
 impl Drop for Term {
     fn drop(&mut self) {
-        // Hangs up, which ends a shell and only detaches from herdr.
+        // Hangs up, which ends the shell and what runs in it.
         let _ = self.pty.send(Msg::Shutdown);
     }
 }
 
 fn window(s: Size, cell: Vec2) -> WindowSize {
     WindowSize { num_lines: s.rows as u16, num_cols: s.cols as u16, cell_width: cell.x as u16, cell_height: cell.y as u16 }
+}
+
+#[cfg(target_os = "macos")]
+fn name_of(pid: i32) -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is as long as we say.
+    let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn name_of(pid: i32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|s| s.trim().to_string())
+}
+
+/// Coding agents, by the name of their program. Words meant for one must never go to a shell or an editor.
+pub const AGENTS: [&str; 10] = ["claude", "codex", "gemini", "aider", "opencode", "amp", "cursor-agent", "goose", "crush", "qwen"];
+
+/// Files written as a terminal writes them when they are dropped on it: whole paths, with spaces and the like escaped, so an
+/// agent sees an image to attach rather than words. `None` when the text isn't only paths of files that are there.
+pub fn files(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let paths: Option<Vec<std::path::PathBuf>> = lines
+        .iter()
+        .map(|l| {
+            let l = l.strip_prefix("file://").map_or(l.to_string(), unescape_url);
+            let p = std::path::PathBuf::from(l);
+            (p.is_absolute() && p.exists()).then_some(p)
+        })
+        .collect();
+    Some(paths?.iter().map(|p| escaped(&p.to_string_lossy())).collect::<Vec<_>>().join(" ") + " ")
+}
+
+/// One path, as a shell reads it back.
+pub fn escaped(path: &str) -> String {
+    path.chars().fold(String::new(), |mut s, c| {
+        if c.is_whitespace() || "'\"\\$`&;()*?!|<>[]{}#~".contains(c) {
+            s.push('\\');
+        }
+        s.push(c);
+        s
+    })
+}
+
+fn unescape_url(u: &str) -> String {
+    let b = u.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        match (b[i], u.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(v)) => {
+                out.push(v);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn paste(text: &str, mode: TermMode) -> Vec<u8> {
@@ -593,6 +709,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_runs_in_front() {
+        let ctx = egui::Context::default();
+        let t = Term::start(("/bin/sh".into(), vec!["-c".into(), "sleep 0.2; exec sleep 5".into()]), None, &ctx).unwrap();
+        let start = std::time::Instant::now();
+        while t.foreground().as_deref() != Some("sleep") {
+            assert!(start.elapsed().as_secs() < 3, "saw {:?}", t.foreground());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
     fn keys() {
         let (n, shift, alt, ctrl) = (Modifiers::NONE, Modifiers::SHIFT, Modifiers::ALT, Modifiers::CTRL);
         let cmd = Modifiers { command: true, mac_cmd: true, ..n };
@@ -616,5 +743,20 @@ mod tests {
         assert_eq!((encode(Key::A, n, none), encode(Key::Num7, alt, none), encode(Key::F, cmd, none)), (None, None, None));
         assert_eq!(paste("a\nb", none), b"a\rb");
         assert_eq!(paste("a\x1b[201~b", TermMode::BRACKETED_PASTE), b"\x1b[200~a[201~b\x1b[201~");
+
+        // A copied file is pasted as a dropped one; anything else as it is.
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mentat paste {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("Screenshot at 00.48.png");
+        std::fs::write(&shot, b"png").unwrap();
+        let want = format!("{} ", shot.to_string_lossy().replace(' ', "\\ "));
+        assert_eq!(files(&shot.to_string_lossy()).as_deref(), Some(want.as_str()));
+        assert_eq!(files(&format!("file://{}", shot.to_string_lossy().replace(' ', "%20"))).as_deref(), Some(want.as_str()));
+        let both = format!("{} {}", want.trim_end(), dir.to_string_lossy().replace(' ', "\\ "));
+        assert_eq!(files(&format!("{}\n{}", shot.display(), dir.display())), Some(both + " "));
+        assert_eq!(files("look at this"), None);
+        assert_eq!(files(&format!("{} and more", shot.display())), None);
+        assert_eq!(files("/no/such/file.png"), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

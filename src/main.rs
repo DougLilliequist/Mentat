@@ -3,7 +3,6 @@
 mod app;
 mod find;
 mod gpu;
-mod herdr;
 mod lang;
 mod layout;
 mod link;
@@ -28,8 +27,8 @@ Mentat: a live node patch of a code base
   mentat mcp [dir]                   MCP server on stdio, for coding agents
   mentat --verify [dir]              check what the window costs, in memory and in updates
 
-  --terminal, or --terminal=<command>, opens the terminal beside the patch. It runs herdr when that is installed,
-  or else your shell, and the patch follows the agent you select in herdr. ⌘J does the same.
+  --terminal, or --terminal=<command>, opens the terminal beside the patch: your shell, or the command, in the project.
+  Each git worktree of the project gets its own, in a list beside it. ⌘J does the same.
 
   --check runs a command in the project after every change and marks the files it
   complains about, e.g. --check 'cargo check --message-format short' or --check 'npx tsc --noEmit'.

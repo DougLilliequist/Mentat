@@ -49,6 +49,7 @@ The checks can't see these. Look at them when the change is about them:
 
 - The look: no round corners, no shadows, no blended fades (dither), black, white and grey, red only for broken.
 - Text that stays sharp and still while the view moves.
-- The terminal with herdr and a real agent: the patch follows the selected agent, and a component goes into its prompt
+- The terminal with a real agent in it (`claude`): the footer names it, a component goes into its prompt, ⌘V of a screenshot
+  attaches it, and with worktrees the list switches patch and terminal together
   once, and only when the prompt shows it.
 - A real trackpad: pinch, scroll momentum, drag.

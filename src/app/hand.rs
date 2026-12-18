@@ -16,7 +16,8 @@ pub enum Drag {
 pub struct Hand {
     pub levels: BTreeMap<String, Spots>,
     /// What each level was before a change, or `None` when nobody had touched it.
-    undo: Vec<(String, Option<Spots>)>,
+    /// One step is the places of one or more levels before a change: a reset of every level is undone at once.
+    pub(super) undo: Vec<Vec<(String, Option<Spots>)>>,
 }
 
 impl Hand {
@@ -151,7 +152,7 @@ impl App {
     }
 
     fn before_change(&mut self) {
-        self.hand.undo.push((self.level.clone(), self.hand.levels.get(&self.level).cloned()));
+        self.hand.undo.push(vec![(self.level.clone(), self.hand.levels.get(&self.level).cloned())]);
         if self.hand.undo.len() > 50 {
             self.hand.undo.remove(0);
         }
@@ -210,8 +211,26 @@ impl App {
         }
     }
 
+    /// Every level of the project back to the layout, as one step to undo.
+    pub(super) fn tidy_all(&mut self, view: Rect, now: f64) {
+        let all: Vec<_> = std::mem::take(&mut self.hand.levels).into_iter().map(|(l, s)| (l, Some(s))).collect();
+        if all.is_empty() {
+            return;
+        }
+        self.hand.undo.push(all);
+        if self.hand.undo.len() > 50 {
+            self.hand.undo.remove(0);
+        }
+        self.set_places(self.level.clone(), None, view, now);
+    }
+
+    /// Levels arranged by hand, in this project.
+    pub(super) fn arranged_levels(&self) -> usize {
+        self.hand.levels.len()
+    }
+
     pub(super) fn undo_move(&mut self, view: Rect, now: f64) {
-        if let Some((level, spots)) = self.hand.undo.pop() {
+        for (level, spots) in self.hand.undo.pop().unwrap_or_default() {
             self.set_places(level, spots, view, now);
         }
     }

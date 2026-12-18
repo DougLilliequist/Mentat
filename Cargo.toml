@@ -21,6 +21,9 @@ tree-sitter-rust = "0.24"
 tree-sitter-python = "0.25"
 alacritty_terminal = "0.26"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 egui_kittest = { version = "0.36", features = ["wgpu", "eframe"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

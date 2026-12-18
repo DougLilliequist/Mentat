@@ -464,7 +464,7 @@ fn tools() -> Value {
             "state": { "type": "string", "enum": ["working", "review", "done", "note", "none"] },
             "text": { "type": "string", "description": "A few words." },
         }), &["path", "state"], false),
-        tool("plan", "Show what you are about to build. Files that don't exist yet appear as dashed ghosts with dashed cords, and turn solid when you write them. List existing files too when you will add cords to them. Replaces the previous plan; an empty list removes it.", json!({
+        tool("plan", "Show what you are about to build. Files that don't exist yet appear as dashed ghosts with dashed cords, and turn solid when you write them. List existing files you will change too, with a note: they show as updating, with the note, until you write them. Replaces the previous plan; an empty list removes it.", json!({
             "nodes": { "type": "array", "items": { "type": "object", "properties": {
                 "path": { "type": "string" },
                 "note": { "type": "string", "description": "What the file is for, in one sentence. Shown inside the ghost." },

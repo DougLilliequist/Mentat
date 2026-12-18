@@ -106,18 +106,13 @@ impl App {
             s.wishes.retain(|w| w.id != id);
             s.wishes.push(link::Wish { id, text: text.clone(), dir: level.clone(), with: with.clone() });
         }
-        // Words for an agent must never end up in a shell, nor answer a question it has open.
+        // Words for an agent must never end up in a shell or an editor.
         let agent = self.side.agent.as_ref().filter(|a| a.name.is_some());
         let (Some(a), Some(t)) = (agent, self.side.term.as_ref().filter(|t| !t.over)) else {
             w.note = "waits for an agent".into();
             w.stage = Stage::Waiting { who: None, had: self.whole.clone() };
             return;
         };
-        let who = a.name.clone().unwrap_or_default();
-        if a.status == "blocked" {
-            w.note = format!("{who} has a question open. Answer that first");
-            return;
-        }
         let dir = self.root.as_ref().map(|r| r.join(&level)).unwrap_or_default();
         let next = if with.is_empty() { String::new() } else { format!(", with {}", with.join(", ")) };
         let say = format!(
@@ -140,7 +135,7 @@ impl App {
         for w in &mut self.wishes.list {
             let Stage::Sending { since, seen, pane } = &w.stage else { continue };
             let (agent, tag) = (self.side.agent.as_ref(), w.tag());
-            let same = agent.is_some_and(|a| a.pane == *pane && a.status != "blocked");
+            let same = agent.is_some_and(|a| a.pane == *pane && a.name.is_some());
             let term = self.side.term.as_ref().filter(|t| !t.over && same);
             if let Some(t) = term.filter(|t| t.count(&tag) > *seen) {
                 // It's in the prompt of the agent it was meant for, and nothing else is open there.
@@ -369,7 +364,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::herdr::Agent;
     use eframe::egui::Event;
     use egui_kittest::Harness;
     use std::time::{Duration, Instant};
@@ -441,19 +435,13 @@ mod tests {
         assert_eq!(h.state().shared.lock().wishes[0].text, "touch x; t f r", "letters are text here, not shortcuts");
         shot(&mut h, "wish-nobody");
 
-        // It has a question open: an Enter would answer that.
-        let agent = |status: &str| Some(Agent { pane: "p".into(), name: Some("claude".into()), status: status.into(), ..Default::default() });
-        h.state_mut().side.agent = agent("blocked");
+        // An agent comes to the front. Now it goes out, once.
+        h.state_mut().side.pretend = Some("claude".into());
+        until(&mut h, "the agent", |a| a.side.agent.as_ref().is_some_and(|a| a.name.is_some()));
         let on = h.state().wishes.list[0].rect.center();
         let on = screen(&h, on);
         click(&mut h, on, egui::PointerButton::Primary);
         assert!(h.state().wishes.typing, "nobody had it, so it can be changed");
-        h.key_press(Key::Enter);
-        h.run_steps(30);
-        assert!(h.state().wishes.list[0].note.contains("question") && !h.state().side.screen().contains("touch"));
-
-        // Now it goes out, once.
-        h.state_mut().side.agent = agent("idle");
         h.event(Event::Text(" blur".into()));
         h.step();
         shot(&mut h, "wish-writing");
